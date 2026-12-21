@@ -12,7 +12,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .backends import TransactionBackend, TransactionSession, diagnose_backends, select_backend
+from .backends import (
+    TransactionBackend,
+    TransactionSession,
+    diagnose_backends,
+    rehydrate_session,
+    select_backend,
+)
 from .cas import WALManager
 from .git_probe import GitBaseline
 from .models import Effect, EffectScope, EffectVerdict, PolicyConfig, RunResult, StageTimings
@@ -79,8 +85,6 @@ class EffectGate:
         self.backend: TransactionBackend = select_backend(self.tx_scratch, preferred=backend)
 
         self._lock = threading.Lock()
-        self._commit_seq = 0
-        self._commit_log: list[tuple[int, tuple[Path, ...]]] = []
         self._baseline: GitBaseline | None = None
         self._held: dict[str, _HeldEntry] = {}
 
@@ -90,12 +94,14 @@ class EffectGate:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def close(self) -> None:
+    def close(self, *, discard_held: bool = False) -> None:
         if self._baseline is not None:
             self._baseline.close()
             self._baseline = None
-        for entry in list(self._held.values()):
-            entry.session.discard()
+        if discard_held:
+            for tx_id, entry in list(self._held.items()):
+                entry.session.discard()
+                self.wal.delete_held(tx_id)
         self._held.clear()
         if self.private_tmp.exists():
             shutil.rmtree(self.private_tmp, ignore_errors=True)
@@ -157,8 +163,7 @@ class EffectGate:
             ephemeral=ephemeral,
         )
 
-        with self._lock:
-            started_seq = self._commit_seq
+        started_seq = self.wal.current_commit_seq()
 
         # Stage 2: Backend session preparation.
         t_prep = time.perf_counter()
@@ -211,9 +216,11 @@ class EffectGate:
             review_lines: tuple[str, ...] = ()
             final_state = "COMMITTED"
 
-            with self._lock:
+            with self.wal.workspace_commit_lock():
                 if verdict.commits:
-                    overlapped = self._overlapping_paths(verdict.committed, started_seq)
+                    overlapped = self.wal.overlapping_committed_paths(
+                        (e.path for e in verdict.committed), started_seq
+                    )
                     if not overlapped:
                         overlapped = session.check_external_conflicts(verdict.committed)
                     if overlapped:
@@ -225,15 +232,15 @@ class EffectGate:
 
                 pending_hold = bool(verdict.held)
                 if verdict.commits:
-                    committed_ws_rels = self._workspace_rel_paths(verdict.committed)
+                    committed_keys = self._wal_keys(verdict.committed)
                     expand_dirs = session.expand_backup_dirs(verdict.roots)
-                    if committed_ws_rels or expand_dirs:
+                    if committed_keys or expand_dirs:
                         self._wal_apply(
                             tx_id=tx_id,
                             command=command,
                             session=session,
                             roots=verdict.roots,
-                            rel_paths=committed_ws_rels,
+                            rel_paths=committed_keys,
                             expand_dirs=expand_dirs,
                             verdict=verdict,
                             keep=pending_hold,
@@ -243,7 +250,7 @@ class EffectGate:
                     else:
                         session.apply(verdict.roots, keep=pending_hold, on_step=on_commit_step)
 
-                    self._record_commit(tuple(e.path for e in verdict.committed))
+                    self.wal.record_workspace_commit(tx_id, tuple(e.path for e in verdict.committed))
                     created_rels = [
                         e.path.relative_to(self.workspace).as_posix()
                         for e in verdict.committed
@@ -261,6 +268,7 @@ class EffectGate:
 
                 if pending_hold:
                     final_state = "HELD"
+                    session.capture_held_fingerprints(verdict.held)
                     review_lines = format_review_lines(
                         verdict,
                         scope,
@@ -268,15 +276,32 @@ class EffectGate:
                         staged_fn=session.staged_path,
                         pre_bytes_fn=session.pre_bytes,
                     )
+                    cur_seq = self.wal.current_commit_seq()
+                    created_at = time.time()
+                    redacted_cmd = redact_command_text(command)
                     self._held[tx_id] = _HeldEntry(
                         tx_id=tx_id,
-                        command=command,
+                        command=redacted_cmd,
                         session=session,
                         verdict=verdict,
                         scope=scope,
                         review_lines=review_lines,
-                        commit_seq=self._commit_seq,
-                        created_at=time.time(),
+                        commit_seq=cur_seq,
+                        created_at=created_at,
+                    )
+                    self.wal.save_held(
+                        tx_id,
+                        {
+                            "tx_id": tx_id,
+                            "command": redacted_cmd,
+                            "backend": session.backend_name,
+                            "created_at": created_at,
+                            "commit_seq": cur_seq,
+                            "review_lines": list(review_lines),
+                            "verdict": verdict.to_dict(),
+                            "scope": scope.to_dict(),
+                            "session_state": session.serialize_state(verdict.held),
+                        },
                     )
                 else:
                     if not verdict.commits:
@@ -364,60 +389,95 @@ class EffectGate:
                 self.wal.rollback(tx_id, force=True, hold_lock=False)
                 raise
 
+    def _load_held_entry(self, tx_id: str) -> _HeldEntry | None:
+        """Load a held transaction from memory or persisted disk state."""
+        disk = self.wal.load_held(tx_id)
+        if disk is None:
+            self._held.pop(tx_id, None)
+            return None
+        entry = self._held.get(tx_id)
+        if entry is not None:
+            return entry
+        session = rehydrate_session(disk["session_state"], self.config)
+        return _HeldEntry(
+            tx_id=disk["tx_id"],
+            command=str(disk.get("command", "")),
+            session=session,
+            verdict=EffectVerdict.from_dict(disk["verdict"]),
+            scope=EffectScope.from_dict(disk["scope"]),
+            review_lines=tuple(disk.get("review_lines", ())),
+            commit_seq=int(disk.get("commit_seq", 0)),
+            created_at=float(disk.get("created_at", 0.0)),
+        )
+
     def list_held(self) -> list[dict]:
-        with self._lock:
-            return [
-                {
-                    "tx_id": h.tx_id,
-                    "command": h.command,
-                    "created_at": h.created_at,
-                    "verdict": h.verdict.summary(),
-                    "review_lines": list(h.review_lines),
-                }
-                for h in self._held.values()
-            ]
+        """List all pending held transactions (including those created by other processes)."""
+        records = self.wal.list_held_records()
+        out: list[dict] = []
+        for rec in records:
+            verdict = EffectVerdict.from_dict(rec["verdict"])
+            out.append({
+                "tx_id": rec["tx_id"],
+                "command": rec.get("command", ""),
+                "backend": rec.get("backend", ""),
+                "created_at": rec.get("created_at", 0.0),
+                "verdict": verdict.summary(),
+                "review_lines": list(rec.get("review_lines", ())),
+            })
+        return out
 
     def inspect_held(self, tx_id: str) -> dict | None:
-        with self._lock:
-            h = self._held.get(tx_id)
-            if h is None:
-                return None
-            return {
-                "tx_id": h.tx_id,
-                "command": h.command,
-                "created_at": h.created_at,
-                "verdict": h.verdict.to_dict(),
-                "review_lines": list(h.review_lines),
-            }
+        rec = self.wal.load_held(tx_id)
+        if rec is None:
+            return None
+        return {
+            "tx_id": rec["tx_id"],
+            "command": rec.get("command", ""),
+            "backend": rec.get("backend", ""),
+            "created_at": rec.get("created_at", 0.0),
+            "verdict": rec["verdict"],
+            "review_lines": list(rec.get("review_lines", ())),
+        }
 
     def approve(self, tx_id: str, *, decision: str = "Approved by human") -> dict:
-        """Apply a held transaction after re-checking concurrent conflicts."""
-        with self._lock:
-            entry = self._held.pop(tx_id, None)
+        """Apply a held transaction (same-process or cross-process) after conflict checks."""
+        with self.wal.workspace_commit_lock():
+            entry = self._load_held_entry(tx_id)
             if entry is None:
                 raise KeyError(f"No held transaction: {tx_id}")
-            overlapped = self._overlapping_paths(entry.verdict.held, entry.commit_seq)
+            self._held.pop(tx_id, None)
+            self.wal.delete_held(tx_id)
+
+            overlapped = self.wal.overlapping_committed_paths(
+                (e.path for e in entry.verdict.held), entry.commit_seq
+            )
             if not overlapped:
                 overlapped = entry.session.check_external_conflicts(entry.verdict.held)
             if overlapped:
                 entry.session.discard()
                 sample = ", ".join(str(p) for p in overlapped[:3])
-                msg = f"Approval aborted: concurrent commit modified {sample}"
-                self.wal.append_audit({"tx_id": tx_id, "timestamp": time.time(), "state": "DISCARDED", "decision": msg})
+                msg = f"Approval aborted: concurrent modification touched {sample}"
+                self.wal.append_audit({
+                    "tx_id": tx_id,
+                    "timestamp": time.time(),
+                    "command": redact_command_text(entry.command),
+                    "state": "DISCARDED",
+                    "decision": msg,
+                })
                 return {"tx_id": tx_id, "state": "DISCARDED", "approved": False, "message": msg}
 
             roots = tuple(dict.fromkeys(e.path for e in entry.verdict.held))
-            rel_paths = self._workspace_rel_paths(entry.verdict.held)
+            wal_keys = self._wal_keys(entry.verdict.held)
             expand_dirs = entry.session.expand_backup_dirs(roots)
             final_verdict = approve_verdict(entry.verdict)
 
-            if rel_paths or expand_dirs:
+            if wal_keys or expand_dirs:
                 self._wal_apply(
                     tx_id=tx_id,
                     command=entry.command,
                     session=entry.session,
                     roots=roots,
-                    rel_paths=rel_paths,
+                    rel_paths=wal_keys,
                     expand_dirs=expand_dirs,
                     verdict=final_verdict,
                     keep=False,
@@ -425,7 +485,7 @@ class EffectGate:
             else:
                 entry.session.apply(roots, keep=False)
 
-            self._record_commit(roots)
+            self.wal.record_workspace_commit(tx_id, roots)
             if self._baseline is not None:
                 git_touched = any(_within(e.path, self.workspace / ".git") for e in entry.verdict.held)
                 committed_rels = self._baseline.record_commit(
@@ -442,28 +502,32 @@ class EffectGate:
                 "tx_id": tx_id,
                 "timestamp": time.time(),
                 "command": redact_command_text(entry.command),
+                "backend": entry.session.backend_name,
                 "state": "COMMITTED",
                 "decision": decision,
-                "rollback_available": bool(rel_paths or expand_dirs),
+                "rollback_available": bool(wal_keys or expand_dirs),
             })
             return {
                 "tx_id": tx_id,
                 "state": "COMMITTED",
                 "approved": True,
                 "message": notice,
-                "rollback_available": bool(rel_paths or expand_dirs),
+                "rollback_available": bool(wal_keys or expand_dirs),
             }
 
     def discard(self, tx_id: str, *, decision: str = "Discarded by human") -> dict:
-        with self._lock:
-            entry = self._held.pop(tx_id, None)
+        with self.wal.workspace_commit_lock():
+            entry = self._load_held_entry(tx_id)
             if entry is None:
                 raise KeyError(f"No held transaction: {tx_id}")
+            self._held.pop(tx_id, None)
+            self.wal.delete_held(tx_id)
             entry.session.discard()
             self.wal.append_audit({
                 "tx_id": tx_id,
                 "timestamp": time.time(),
                 "command": redact_command_text(entry.command),
+                "backend": entry.session.backend_name,
                 "state": "DISCARDED",
                 "decision": decision,
             })
@@ -471,7 +535,7 @@ class EffectGate:
 
     def rollback(self, tx_id: str, *, force: bool = False) -> dict:
         """Conflict-checked rollback via the CAS Undo WAL."""
-        with self._lock:
+        with self.wal.workspace_commit_lock():
             rec = self.wal.rollback(tx_id, force=force)
             if rec.get("state") == "ROLLED_BACK":
                 if self._baseline is not None:
@@ -486,23 +550,11 @@ class EffectGate:
                 })
             return rec
 
-    def _workspace_rel_paths(self, effects: Sequence[Effect]) -> list[str]:
-        rels: list[str] = []
+    def _wal_keys(self, effects: Sequence[Effect]) -> list[str]:
+        keys: list[str] = []
         for e in effects:
             if _within(e.path, self.workspace) and e.path != self.workspace:
-                rels.append(e.path.relative_to(self.workspace).as_posix())
-        return list(dict.fromkeys(rels))
-
-    def _overlapping_paths(self, effects: Sequence[Effect], started_after: int) -> list[Path]:
-        changed = [p for seq, paths in self._commit_log if seq > started_after for p in paths]
-        hits: list[Path] = []
-        for e in effects:
-            if any(_within(e.path, other) or _within(other, e.path) for other in changed):
-                hits.append(e.path)
-        return hits
-
-    def _record_commit(self, paths: tuple[Path, ...]) -> None:
-        self._commit_seq += 1
-        if paths:
-            self._commit_log.append((self._commit_seq, paths))
-        del self._commit_log[:-256]
+                keys.append(e.path.relative_to(self.workspace).as_posix())
+            elif e.path != self.workspace:
+                keys.append(str(e.path.resolve()))
+        return list(dict.fromkeys(keys))

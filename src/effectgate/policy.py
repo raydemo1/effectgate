@@ -425,8 +425,28 @@ def decide_effects(
                 losses.append((effect, rel, min(effect.lost_bytes, size), False))
 
         if effect.kind == "deleted" or effect.is_dir:
-            for child_rel in baseline.under(rel):
+            known_under = set(baseline.under(rel))
+            for child_rel in known_under:
                 losses.append((effect, child_rel, baseline.valued[child_rel], True))
+            # O(deleted_dir): also catch mid-session created protected ignored assets inside a deleted dir.
+            dir_full = scope.workspace / rel
+            if effect.kind == "deleted" and cfg.protected_ignore_patterns and dir_full.is_dir():
+                scanned = 0
+                for dirpath, dirnames, filenames in os.walk(dir_full):
+                    dirnames[:] = [d for d in dirnames if d not in cfg.regenerable_dirs]
+                    for fname in filenames:
+                        scanned += 1
+                        if scanned > cfg.early_stop_count * 4:
+                            break
+                        child_abs = Path(dirpath) / fname
+                        child_rel = child_abs.relative_to(scope.workspace).as_posix()
+                        if child_rel not in known_under and matches_any_pattern(
+                            child_rel, cfg.protected_ignore_patterns
+                        ):
+                            st_c = _lstat_or_none(child_abs)
+                            losses.append((effect, child_rel, max(1, st_c.st_size if st_c else 1), True))
+                    if scanned > cfg.early_stop_count * 4:
+                        break
 
     whole_lost = [name for _, name, _, is_whole in losses if is_whole]
     moves = inspector.detect_relocations(whole_lost) if inspector is not None and whole_lost else {}

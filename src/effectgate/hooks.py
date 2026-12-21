@@ -42,7 +42,8 @@ def process_pre_tool_use(
 
     if mode == "rewrite":
         # Global options MUST precede the subcommand so EffectGate's CLI parser accepts them.
-        wrapped = f"effectgate --workspace {shlex.quote(str(ws))} run -- {command}"
+        ws_arg = f'"{ws}"' if sys.platform == "win32" else shlex.quote(str(ws))
+        wrapped = f"effectgate --workspace {ws_arg} run -- {command}"
         updated = dict(tool_input)
         updated["command"] = wrapped
         return {

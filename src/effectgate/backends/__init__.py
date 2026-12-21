@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..models import PolicyConfig
 from .base import BackendRun, TransactionBackend, TransactionSession
-from .linux_overlay import LinuxOverlayBackend
-from .macos_apfs import MacOSAPFSBackend
-from .snapshot import ShadowSnapshotBackend
+from .linux_overlay import LinuxOverlayBackend, LinuxOverlaySession
+from .macos_apfs import MacOSAPFSBackend, MacOSAPFSSession
+from .snapshot import ShadowSnapshotBackend, ShadowSnapshotSession
 
 __all__ = [
     "BackendRun",
@@ -16,8 +17,23 @@ __all__ = [
     "TransactionBackend",
     "TransactionSession",
     "diagnose_backends",
+    "rehydrate_session",
     "select_backend",
 ]
+
+
+def rehydrate_session(state: dict, config: PolicyConfig) -> TransactionSession:
+    """Reconstruct a persisted staged TransactionSession in another process."""
+    backend = str(state.get("backend", ""))
+    mapping: dict[str, type[TransactionSession]] = {
+        LinuxOverlaySession.backend_name: LinuxOverlaySession,
+        MacOSAPFSSession.backend_name: MacOSAPFSSession,
+        ShadowSnapshotSession.backend_name: ShadowSnapshotSession,
+    }
+    cls = mapping.get(backend)
+    if cls is None:
+        raise ValueError(f"Cannot rehydrate unknown backend session: {backend!r}")
+    return cls.from_serialized(state, config)
 
 
 def all_backends() -> list[TransactionBackend]:

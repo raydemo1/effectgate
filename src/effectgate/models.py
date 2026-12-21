@@ -107,6 +107,17 @@ class Effect:
             "metadata_only": self.metadata_only,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict) -> Effect:
+        return cls(
+            path=Path(data["path"]),
+            kind=data["kind"],
+            is_dir=bool(data.get("is_dir", False)),
+            files=int(data.get("files", 1)),
+            lost_bytes=int(data.get("lost_bytes", 0)),
+            metadata_only=bool(data.get("metadata_only", False)),
+        )
+
 
 @dataclass(frozen=True)
 class PolicyConfig:
@@ -152,6 +163,21 @@ class EffectScope:
         all_writable = tuple(dict.fromkeys((*roots, *(Path(g).resolve() for g in grants))))
         all_ephemeral = tuple(Path(e).resolve() for e in ephemeral)
         return cls(workspace=root, writable=all_writable, ephemeral=all_ephemeral)
+
+    def to_dict(self) -> dict:
+        return {
+            "workspace": str(self.workspace),
+            "writable": [str(p) for p in self.writable],
+            "ephemeral": [str(p) for p in self.ephemeral],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> EffectScope:
+        return cls(
+            workspace=Path(data["workspace"]),
+            writable=tuple(Path(p) for p in data.get("writable", ())),
+            ephemeral=tuple(Path(p) for p in data.get("ephemeral", ())),
+        )
 
 
 @dataclass(frozen=True)
@@ -201,10 +227,28 @@ class EffectVerdict:
             "requires_human": self.requires_human,
             "lost_names": list(self.lost_names),
             "moves": [list(m) for m in self.moves],
+            "roots": [str(r) for r in self.roots],
             "committed": [e.to_dict() for e in self.committed],
             "held": [e.to_dict() for e in self.held],
             "ephemeral": [e.to_dict() for e in self.ephemeral],
         }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> EffectVerdict:
+        return cls(
+            action=data["action"],
+            reasons=tuple(data.get("reasons", ())),
+            committed=tuple(Effect.from_dict(e) for e in data.get("committed", ())),
+            held=tuple(Effect.from_dict(e) for e in data.get("held", ())),
+            ephemeral=tuple(Effect.from_dict(e) for e in data.get("ephemeral", ())),
+            roots=tuple(Path(r) for r in data.get("roots", ())),
+            lost_files=int(data.get("lost_files", 0)),
+            lost_bytes=int(data.get("lost_bytes", 0)),
+            requires_human=bool(data.get("requires_human", False)),
+            lost_names=tuple(data.get("lost_names", ())),
+            moves=tuple((m[0], m[1]) for m in data.get("moves", ())),
+            triggered_rules=tuple(data.get("triggered_rules", ())),
+        )
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,20 @@ CHUNK_SIZE = 65_536
 # re-entrant EffectGate opened on the same thread never rolls back a live tx.
 _IN_PROCESS_LOCK = threading.Lock()
 _IN_PROCESS_ACTIVE_TXS: set[tuple[Path, str]] = set()
+_WORKSPACE_COMMIT_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_workspace_rlock(state_dir: Path) -> threading.RLock:
+    with _IN_PROCESS_LOCK:
+        lock = _WORKSPACE_COMMIT_LOCKS.get(state_dir)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_COMMIT_LOCKS[state_dir] = lock
+        return lock
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
 
 
 def _try_lock_fd(fd: int) -> bool:
@@ -219,11 +233,132 @@ class WALManager:
         self.cas = CASStore(self.state_dir / "cas")
         self.wal_dir = self.state_dir / "wal"
         self.wal_dir.mkdir(parents=True, exist_ok=True)
+        self.held_dir = self.state_dir / "held"
+        self.held_dir.mkdir(parents=True, exist_ok=True)
         self.locks_dir = self.state_dir / "locks"
         self.locks_dir.mkdir(parents=True, exist_ok=True)
         self.origins_path = self.state_dir / "origins.json"
         self.audit_path = self.state_dir / "audit.jsonl"
+        self.commit_log_path = self.state_dir / "commit_log.jsonl"
         self._origins: dict[str, dict] = self._load_origins()
+
+    def _resolve_wal_path(self, key: str) -> Path:
+        p = Path(key)
+        return p if p.is_absolute() else self.workspace / key
+
+    @staticmethod
+    def _normalize_wal_key(key: str) -> str:
+        p = Path(key)
+        if p.is_absolute():
+            return str(p.resolve())
+        return key.strip("/")
+
+    @contextlib.contextmanager
+    def workspace_commit_lock(self, *, timeout: float = 30.0) -> Iterator[None]:
+        """Serialize workspace commits/approvals/rollbacks across threads AND processes."""
+        rlock = _get_workspace_rlock(self.state_dir)
+        with rlock:
+            lock_path = self.locks_dir / "workspace_commit.lock"
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            acquired = False
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"1")
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if _try_lock_fd(fd):
+                        acquired = True
+                        break
+                    time.sleep(0.01)
+                if not acquired:
+                    raise TimeoutError("Timed out waiting for workspace commit lock")
+                yield
+            finally:
+                if acquired:
+                    _unlock_fd(fd)
+                os.close(fd)
+
+    def _read_commit_log(self, limit: int = 512) -> list[dict]:
+        if not self.commit_log_path.exists():
+            return []
+        try:
+            lines = self.commit_log_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        entries: list[dict] = []
+        for line in lines[-limit:]:
+            if not line.strip():
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return entries
+
+    def current_commit_seq(self) -> int:
+        entries = self._read_commit_log(limit=16)
+        return int(entries[-1].get("seq", 0)) if entries else 0
+
+    def record_workspace_commit(self, tx_id: str, paths: Iterable[Path]) -> int:
+        """Append a committed path set to `commit_log.jsonl` (caller holds workspace_commit_lock)."""
+        seq = self.current_commit_seq() + 1
+        entry = {
+            "seq": seq,
+            "tx_id": tx_id,
+            "timestamp": time.time(),
+            "paths": [str(Path(p).resolve()) for p in paths],
+        }
+        self.commit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.commit_log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+        return seq
+
+    def overlapping_committed_paths(self, target_paths: Iterable[Path], started_after_seq: int) -> list[Path]:
+        """Return any path in `target_paths` overlapping a cross-process commit after `started_after_seq`."""
+        changed: list[Path] = []
+        for entry in self._read_commit_log(limit=512):
+            if int(entry.get("seq", 0)) > started_after_seq:
+                changed.extend(Path(p) for p in entry.get("paths", ()))
+        if not changed:
+            return []
+        hits: list[Path] = []
+        for raw in target_paths:
+            p = Path(raw).resolve()
+            if any(_within(p, other) or _within(other, p) for other in changed):
+                hits.append(p)
+        return hits
+
+    def held_path(self, tx_id: str) -> Path:
+        return self.held_dir / f"{tx_id}.json"
+
+    def save_held(self, tx_id: str, record: dict) -> None:
+        _atomic_write_json(self.held_path(tx_id), record)
+
+    def load_held(self, tx_id: str) -> dict | None:
+        path = self.held_path(tx_id)
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def delete_held(self, tx_id: str) -> None:
+        with contextlib.suppress(OSError):
+            self.held_path(tx_id).unlink(missing_ok=True)
+
+    def list_held_records(self) -> list[dict]:
+        records: list[dict] = []
+        if not self.held_dir.exists():
+            return records
+        for path in self.held_dir.glob("*.json"):
+            try:
+                records.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                continue
+        records.sort(key=lambda r: float(r.get("created_at", 0.0)), reverse=True)
+        return records
 
     def _load_origins(self) -> dict[str, dict]:
         if not self.origins_path.exists():
@@ -296,7 +431,7 @@ class WALManager:
                 _IN_PROCESS_ACTIVE_TXS.discard(key)
 
     def _snapshot_single(self, rel: str, *, store_blob: bool) -> PreImage:
-        full = self.workspace / rel
+        full = self._resolve_wal_path(rel)
         try:
             st = os.lstat(full)
         except FileNotFoundError:
@@ -337,35 +472,40 @@ class WALManager:
         expand_dirs: Iterable[str] = (),
         store_blobs: bool = True,
     ) -> list[PreImage]:
-        """Capture exact images for touched paths.
+        """Capture exact images for touched paths (workspace-relative or granted absolute).
 
         Directories in `expand_dirs` (e.g. deleted or opaque-replaced directories)
         are recursively expanded so every file inside them is backed up in CAS.
         Directories NOT in `expand_dirs` (e.g. metadata-only `chmod` on an
         existing directory) capture only the directory entry itself.
         """
-        expand_set = {p.strip("/") for p in expand_dirs if p.strip("/")}
+        expand_set = {self._normalize_wal_key(p) for p in expand_dirs if self._normalize_wal_key(p)}
         seen: set[str] = set()
         images: list[PreImage] = []
 
-        def _capture_one(rel: str, recurse: bool) -> None:
-            norm = rel.strip("/")
+        def _capture_one(raw_key: str, recurse: bool) -> None:
+            norm = self._normalize_wal_key(raw_key)
             if not norm or norm in seen:
                 return
             seen.add(norm)
             img = self._snapshot_single(norm, store_blob=store_blobs)
             images.append(img)
             if img.kind == "dir" and recurse:
-                full = self.workspace / norm
+                full = self._resolve_wal_path(norm)
+                is_abs = Path(norm).is_absolute()
                 for dirpath, dirnames, filenames in os.walk(full):
                     for child_name in (*dirnames, *filenames):
                         child_abs = Path(dirpath) / child_name
-                        child_rel = child_abs.relative_to(self.workspace).as_posix()
-                        if child_rel not in seen:
-                            _capture_one(child_rel, recurse=True)
+                        child_key = (
+                            str(child_abs.resolve())
+                            if is_abs
+                            else child_abs.relative_to(self.workspace).as_posix()
+                        )
+                        if child_key not in seen:
+                            _capture_one(child_key, recurse=True)
 
         for rel in rel_paths:
-            norm = rel.strip("/")
+            norm = self._normalize_wal_key(rel)
             _capture_one(norm, recurse=(norm in expand_set))
         for rel in expand_set:
             _capture_one(rel, recurse=True)
@@ -561,11 +701,11 @@ class WALManager:
             # 1. Remove newly created paths deepest-first.
             created = sorted(
                 (img for img in images if img.kind == "missing"),
-                key=lambda img: len(Path(img.rel_path).parts),
+                key=lambda img: len(self._resolve_wal_path(img.rel_path).parts),
                 reverse=True,
             )
             for img in created:
-                target = self.workspace / img.rel_path
+                target = self._resolve_wal_path(img.rel_path)
                 if on_step:
                     on_step(f"remove:{img.rel_path}")
                 _remove_path(target)
@@ -573,10 +713,10 @@ class WALManager:
             # 2. Recreate directories shallowest-first (restore permissions after files).
             dirs = sorted(
                 (img for img in images if img.kind == "dir"),
-                key=lambda img: len(Path(img.rel_path).parts),
+                key=lambda img: len(self._resolve_wal_path(img.rel_path).parts),
             )
             for img in dirs:
-                target = self.workspace / img.rel_path
+                target = self._resolve_wal_path(img.rel_path)
                 if on_step:
                     on_step(f"mkdir:{img.rel_path}")
                 try:
@@ -592,12 +732,12 @@ class WALManager:
             # 3. Restore files and symlinks.
             for img in images:
                 if img.kind == "file" and img.sha256:
-                    target = self.workspace / img.rel_path
+                    target = self._resolve_wal_path(img.rel_path)
                     if on_step:
                         on_step(f"restore:{img.rel_path}")
                     self.cas.restore_file(img.sha256, target, img.mode, img.mtime_ns)
                 elif img.kind == "symlink" and img.link_target is not None:
-                    target = self.workspace / img.rel_path
+                    target = self._resolve_wal_path(img.rel_path)
                     if on_step:
                         on_step(f"symlink:{img.rel_path}")
                     _remove_path(target)
@@ -607,7 +747,7 @@ class WALManager:
             # 4. Restore directory modes deepest-first (in case mode removes write bit).
             for img in reversed(dirs):
                 if img.mode is not None:
-                    target = self.workspace / img.rel_path
+                    target = self._resolve_wal_path(img.rel_path)
                     with contextlib.suppress(OSError):
                         os.chmod(target, stat.S_IMODE(img.mode))
 

@@ -1,7 +1,7 @@
 # EffectGate
 
 **Effect-based transactional execution gate for AI coding agents.**  
-*Copy-on-Write Isolation · Tiered Git-Recoverability Policy · Crash-Recoverable CAS Undo WAL · Zero-Dependency MCP / Hook / Web Control Plane*
+*Copy-on-Write Isolation · Tiered Git-Recoverability Policy · Crash-Recoverable CAS Undo WAL · One-Command CLI / Desktop / Plugin / Agent Skill Integration*
 
 ---
 
@@ -54,9 +54,10 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 
 ## Key Engineering Guarantees (and Their Exact Boundaries)
 
-1. **Crash-Recoverable WAL & Conflict-Checked Rollback (`src/effectgate/cas.py`)**
-   - Captures SHA-256 content-addressed pre-images (single-pass streaming write, no hash-then-reopen race) for every path in the write plan — including full subtrees of deleted or overlayfs opaque-replaced directories, and directory permission changes (`chmod`).
-   - Holds per-transaction advisory OS locks (`flock` / `msvcrt.locking`) + an in-process active registry so a concurrent reader/process never misidentifies a live `APPLYING` or `ROLLING_BACK` transaction as crashed.
+1. **Crash-Recoverable WAL, Cross-Process Locks & Conflict-Checked Rollback (`src/effectgate/cas.py`)**
+   - Captures SHA-256 content-addressed pre-images (single-pass streaming write, no hash-then-reopen race) for every path in the write plan — including full subtrees of deleted or overlayfs opaque-replaced directories, directory permission changes (`chmod`), and explicitly granted directories outside the workspace (`grants=[...]`).
+   - Serializes workspace commits/approvals/rollbacks across threads and processes via a workspace commit lock + `commit_log.jsonl`, and holds per-transaction advisory OS locks (`flock` / `msvcrt.locking`) + an in-process active registry so a concurrent reader/process never misidentifies a live `APPLYING` or `ROLLING_BACK` transaction as crashed.
+   - Persists `HELD` transactions to `<state_dir>/held/<tx_id>.json` with exact live-disk fingerprints so a held command from a CLI / Claude Code hook can be inspected, approved, or discarded from a separate CLI invocation, MCP call, or Web UI — aborting safely if the user edited the held path in the meantime.
    - Records `post_images` on commit. `rollback(tx_id)` checks all touched paths first and **refuses with `state="CONFLICT"`** if a user edited any file after commit (pass `--force` to back up conflicting current files to CAS before restoring).
    - Persists `ROLLING_BACK` before mutating disk so an interrupted rollback completes cleanly on next recovery.
    - Multi-phase `PARTIAL` approvals merge new pre-images without overwriting Phase 1's earlier pre-images.
@@ -77,33 +78,63 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 
 ---
 
-## Quick Start & 60-Second Deterministic Demo
+## Plug-and-Play Integration (CLI, Desktop, Plugin, & Agent Skill)
 
-Requires Python 3.11+ and Git (zero third-party runtime dependencies). On Linux, install `bubblewrap` (`bwrap >= 0.10`) for full kernel overlayfs isolation.
+Install once, then wire EffectGate into your real CLI or desktop coding agent in a single command (all installers use atomic, idempotent JSON/TOML merges with `.bak` backups and support `--dry-run` and `uninstall`):
 
 ```bash
-pip install -e ".[dev]"
+pip install -e .
 
-# 1. Run the zero-LLM deterministic verification demo:
-effectgate demo
-
-# 2. Check available isolation backends on this host:
+# 1. Inspect host backend & installed integrations:
 effectgate doctor
 
-# 3. Execute a command inside EffectGate (global options before or after subcommand):
-effectgate --workspace /path/to/repo run -- git status
+# 2. Claude Code (PreToolUse Bash Hook + .mcp.json + Agent Skill):
+effectgate --workspace /path/to/repo install claude-code --scope project
+# Or load this repo directly as a Claude Code plugin:
+# claude --plugin-dir /path/to/effectgate
 
-# 4. Inspect audit log (read-only, never triggers recovery):
+# 3. Claude Desktop (merges absolute Python/effectgate path into claude_desktop_config.json):
+effectgate --workspace /path/to/repo install claude-desktop
+
+# 4. Cursor (.cursor/mcp.json + Agent Skill):
+effectgate --workspace /path/to/repo install cursor --scope project
+
+# 5. OpenAI Codex CLI (config.toml MCP server + Agent Skill):
+effectgate --workspace /path/to/repo install codex --scope user
+
+# 6. Any Agent Skills-compatible client (Antigravity / OpenCode / Windsurf / Cline):
+effectgate --workspace /path/to/repo install skill --scope project
+# Or print the bundled SKILL.md directly:
+effectgate skill
+
+# Preview any install without modifying files, or cleanly remove later:
+effectgate --workspace /path/to/repo install claude-code --dry-run
+effectgate --workspace /path/to/repo uninstall claude-code --scope project
+```
+
+### Cross-Process CLI & Web Approval Loop
+
+```bash
+# Run a command (exit code 2 when HELD; workspace remains untouched):
+effectgate --workspace /path/to/repo run -- git checkout -- app.py
+
+# Inspect pending held transactions from another terminal (read-only):
+effectgate --workspace /path/to/repo held
+effectgate --workspace /path/to/repo inspect <tx_id>
+
+# Approve or discard a persisted held transaction:
+effectgate --workspace /path/to/repo approve <tx_id>
+effectgate --workspace /path/to/repo discard <tx_id>
+
+# Undo a committed transaction (conflict-checked; pass --force to backup newer edits & restore):
+effectgate --workspace /path/to/repo rollback <tx_id>
+
+# Read-only audit ledger & interactive Web Control Plane:
 effectgate --workspace /path/to/repo log --limit 20
-
-# 5. Launch the local Web Approval & Rollback Console:
 effectgate --workspace /path/to/repo ui --port 8765
 
-# 6. Print ready-to-paste Claude Code PreToolUse hook config:
-effectgate hook --print-config
-
-# 7. Start stdio MCP server for Claude Code / Cursor / LangGraph:
-effectgate --workspace /path/to/repo mcp
+# Run the self-contained 60-second deterministic demo (zero LLM required):
+effectgate demo
 ```
 
 ---
@@ -114,17 +145,25 @@ All suites execute real commands and assert against on-disk SHA-256 fingerprints
 
 | Verification Suite | Command | Scope |
 | :--- | :--- | :--- |
-| **Core + Consistency Regressions** | `pytest -v` | 34 tests covering CAS WAL, live-apply locking, conflict-checked & crash-recoverable rollback, partial-approval WAL merge, concurrent IDE edit protection, HEAD cache invalidation, staged-only index edits, >64 MiB protected DB truncation, `.env` audit redaction, Hook CLI parsing, MCP, Web UI, and Linux overlayfs (`opaque` dir failure recovery, directory `chmod` undo, transactional `grants`, `/tmp` read-only workspace, `~/.ssh` masking) |
+| **Core, Consistency & Integration Suite** | `pytest -v` | 43 repo tests (+ 15 external consistency regressions verified 58/58 on WSL2 Linux `bubblewrap 0.13.1`) covering CAS WAL, live-apply & cross-process workspace locks, cross-process Hook→HELD→approve→rollback, grants WAL rollback, conflict-checked & crash-recoverable rollback, partial-approval WAL merge, concurrent IDE edit protection, HEAD cache invalidation, staged-only index edits, >64 MiB protected DB truncation, `.env` audit redaction, plugin/MCP/Skill installers, Web UI, and Linux overlayfs (`opaque` dir recovery, dir `chmod` undo, transactional `grants`, `/tmp` read-only workspace, `~/.ssh` masking) |
 | **Crash-Consistency Chaos Harness** | `python -m benchmarks.chaos_crash` | 5/5 passed: Python exception injection at commit steps 1–4 + simulated `APPLYING` torn-file startup recovery (note: verifies Python exceptions and process-crash recovery, not physical power loss) |
 | **Adversarial & Incident Regression** | `python -m benchmarks.incidents` | 8/8 passed: Codex #6022, `.env`/`.db` deletion, `cat f f f` bloat, multi-step slow nibble, 25/150 submodule wipe, `.bak/` laundering, mid-session IDE edit sync, legit `git stash` allowed |
 | **Static Lint** | `ruff check src tests benchmarks` | 0 warnings / 0 errors |
 
-### Targeted Micro-Benchmarks vs. Full Path Complexity
+### End-to-End Linux (`bubblewrap 0.13.1`) Scale Benchmark vs. Complexity
+
+Measured via `python3 -m benchmarks.bench_scale --e2e --backend linux_overlay` on WSL2 Ubuntu 24.04 (`Python 3.12.3`, `bubblewrap 0.13.1`, clean Git repos of 100 / 1,000 / 5,000 files; warm `true` is median of 5 runs):
+
+| Repo Scale | Cold `true` total | Cold `baseline_sync` | Warm `true` median total | Warm `sync` | Warm `bwrap exec` | Warm `post` | 1-File Write + WAL | CAS Rollback |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 files | 43.99 ms | 25.47 ms | 18.27 ms | 5.11 ms | 7.92 ms | 1.44 ms | 41.88 ms | 8.75 ms |
+| 1,000 files | 73.26 ms | 55.58 ms | 19.38 ms | 6.35 ms | 8.10 ms | 1.07 ms | 35.87 ms | 8.91 ms |
+| 5,000 files | 98.19 ms | 84.60 ms | 22.47 ms | 8.94 ms | 8.26 ms | 1.15 ms | 40.35 ms | 6.97 ms |
 
 Be explicit about what is `O(touched)` and what is **not**:
 
-- **Optimized to `O(touched)` / `O(new_commits)`**: lazy `HEAD` blob reads via persistent `git cat-file --batch` (**~10.9×** faster than per-file `git show` loops on 20 blobs), lazy cold-start without eager `git show` (**~8.7×** faster on 40 dirty files), incremental `saved_in_git` via `--not <old_tips>`, CAS pre-image backups, and bounded overlayfs subtree counting (`early_stop_count=256`).
-- **Still scales with workspace / history size**: initial `git ls-files` + `git status --porcelain` per sync (`O(repo)`), full workspace copy in `shadow_snapshot` on platforms without kernel CoW, and reading `wal/*.json` during startup recovery.
+- **`O(touched)` / `O(new_commits)`**: overlayfs post-exec effect extraction & policy (`~1.1–1.4 ms` flat across 100–5,000 files), pure-Python `.git/HEAD` resolution, lazy `HEAD` blob reads via persistent `git cat-file --batch` (**~10.9×** faster than per-file `git show` loops on 20 blobs), lazy cold-start without eager `git show` (**~8.7×** faster on 40 dirty files), incremental `saved_in_git` via `--not <old_tips>`, CAS pre-image backups & rollback (`~7–9 ms`), and bounded subtree counting (`early_stop_count=256`).
+- **Still scales with workspace / history size**: initial `git ls-files` at cold start (`25 ms → 85 ms` across 100–5,000 files), `git status --porcelain` per sync (`5.1 ms → 8.9 ms`), full workspace copy in `shadow_snapshot` on platforms without kernel CoW, and reading `wal/*.json` during startup recovery.
 
 ---
 
@@ -144,7 +183,7 @@ Be explicit about what is `O(touched)` and what is **not**:
 - **Compensating WAL, not filesystem-snapshot ACID.** Multi-file commits apply path-by-path under a per-transaction lock; external processes observing the workspace mid-commit may see intermediate files, and durability is verified against Python exceptions and process crashes (not physical power-loss fsync ordering of parent directories).
 - **Non-zero exit codes still commit by default.** If a command writes a file and exits non-zero (e.g. partial build artifact or failed test writing a fixture), safe in-scope writes commit unless policy flags destructive loss.
 - **Host containment strength varies by OS backend.** Full pre-exec mount + network + secret-mask isolation requires Linux (`linux_overlay` with `bwrap >= 0.10` and unprivileged userns; Ubuntu 24.04+ may require allowing `bwrap` in AppArmor). macOS uses APFS `clonefile` CoW for the workspace without network namespaces (not yet verified on physical macOS hardware). Windows uses `shadow_snapshot` (`pre_exec_isolated=false`) which isolates workspace writes against a pre-command index and detects concurrent IDE edits on touched paths, but does not confine absolute host paths outside the workspace.
-- **Held transaction lifecycle.** Held transactions currently live in the owning `EffectGate` process (CLI `run` exits after reporting a held diff; interactive approval works via `effectgate ui`, `effectgate mcp`, or the Python SDK). MCP's `tx_approve` delegates authorization to the MCP client host.
+- **Held transaction cleanup & MCP approval trust model.** Persisted held transactions remain in `<state_dir>/held/` until approved or discarded (by CLI, Web UI, or MCP). MCP's `tx_approve` delegates human-authorization enforcement to the MCP client host (paired with `SKILL.md` instructing agents never to self-approve or bypass holds).
 - **Threat model is accidental agent mistakes, not a hostile adversary.** Default `--unshare-net` and `~/.ssh`/`~/.aws` masking reduce accidental secret leakage, but a malicious process with granted network access could still exfiltrate readable source files inside the workspace.
 
 ---

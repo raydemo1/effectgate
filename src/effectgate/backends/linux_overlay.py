@@ -30,6 +30,7 @@ from pathlib import Path
 
 from ..models import Effect, PolicyConfig
 from .base import BackendRun, TransactionBackend, TransactionSession
+from .snapshot import EntryFingerprint, fingerprint_entry
 
 OPAQUE_XATTRS = ("user.overlay.opaque", "trusted.overlay.opaque")
 _OVERLAY_XATTR_PREFIXES = ("user.overlay.", "trusted.overlay.")
@@ -342,6 +343,12 @@ class LinuxOverlaySession(TransactionSession):
         self.bwrap_bin = bwrap_bin
         scratch.mkdir(parents=True, exist_ok=True)
         self._root: Path | None = Path(tempfile.mkdtemp(prefix="eg-tx-", dir=scratch))
+        root_st = _lstat(self._root)
+        self._created_cutoff_ns: int = max(
+            root_st.st_mtime_ns if root_st is not None else 0,
+            time.time_ns(),
+        )
+        self._held_fingerprints: dict[str, EntryFingerprint | None] = {}
         self.layers: list[_OverlayLayer] = []
         self._home = Path(os.path.expanduser("~")).resolve()
 
@@ -484,19 +491,109 @@ class LinuxOverlaySession(TransactionSession):
         return tuple(found)
 
     def expand_backup_dirs(self, roots: Sequence[Path]) -> tuple[str, ...]:
-        """Return workspace-relative directories whose entire subtree will be removed/replaced."""
+        """Return workspace-relative (or granted absolute) dirs whose subtree will be replaced/deleted."""
         selected = tuple(Path(r).resolve() for r in roots)
         dirs: list[Path] = []
         for layer in self.layers:
-            if layer.target != self.workspace:
+            if layer.session is not None:
+                continue
+            if not any(_within(layer.target, r) or _within(r, layer.target) for r in selected):
                 continue
             _collect_opaque_dirs(layer.upper, layer.target, dirs)
-        rels: list[str] = []
+        keys: list[str] = []
         for d in dirs:
+            if not any(_within(d, r) or _within(r, d) for r in selected):
+                continue
             if _within(d, self.workspace) and d != self.workspace:
-                if any(_within(d, r) or _within(r, d) for r in selected):
-                    rels.append(d.relative_to(self.workspace).as_posix())
-        return tuple(dict.fromkeys(rels))
+                keys.append(d.relative_to(self.workspace).as_posix())
+            elif d != self.workspace:
+                keys.append(str(d.resolve()))
+        return tuple(dict.fromkeys(keys))
+
+    def capture_held_fingerprints(self, effects: Sequence[Effect]) -> None:
+        """Record exact live lower-layer fingerprints for touched paths before holding."""
+        for e in effects:
+            key = str(e.path.resolve())
+            self._held_fingerprints[key] = fingerprint_entry(e.path)
+
+    def check_external_conflicts(self, effects: Sequence[Effect]) -> list[Path]:
+        """Detect concurrent external edits to lower paths during run or while HELD."""
+        conflicts: list[Path] = []
+        for e in effects:
+            resolved = e.path.resolve()
+            key = str(resolved)
+            if key in self._held_fingerprints:
+                expected = self._held_fingerprints[key]
+                actual = fingerprint_entry(resolved)
+                if (expected is None) != (actual is None):
+                    conflicts.append(e.path)
+                elif expected is not None and actual is not None:
+                    if (
+                        expected.kind != actual.kind
+                        or (expected.kind == "file" and expected.sha256 != actual.sha256)
+                        or (expected.kind == "symlink" and expected.link_target != actual.link_target)
+                    ):
+                        conflicts.append(e.path)
+                continue
+            # Live run path (not yet held): check lower-layer mtime/ctime against session start cutoff.
+            st = _lstat(resolved)
+            if st is None:
+                if e.kind == "modified":
+                    conflicts.append(e.path)
+                continue
+            if max(st.st_mtime_ns, st.st_ctime_ns) > self._created_cutoff_ns:
+                conflicts.append(e.path)
+        return conflicts
+
+    def serialize_state(self, held_effects: Sequence[Effect] = ()) -> dict:
+        if held_effects and not self._held_fingerprints:
+            self.capture_held_fingerprints(held_effects)
+        return {
+            "backend": self.backend_name,
+            "workspace": str(self.workspace),
+            "root": str(self._root) if self._root is not None else "",
+            "bwrap_bin": self.bwrap_bin,
+            "created_cutoff_ns": self._created_cutoff_ns,
+            "layers": [
+                {
+                    "target": str(layer.target),
+                    "upper": str(layer.upper),
+                    "work": str(layer.work),
+                    "session": str(layer.session) if layer.session is not None else None,
+                }
+                for layer in self.layers
+            ],
+            "held_fingerprints": {
+                k: (v.to_dict() if v is not None else None)
+                for k, v in self._held_fingerprints.items()
+            },
+        }
+
+    @classmethod
+    def from_serialized(cls, state: dict, config: PolicyConfig) -> LinuxOverlaySession:
+        sess = cls.__new__(cls)
+        sess.workspace = Path(state["workspace"]).resolve()
+        sess.config = config
+        sess.private_tmp = None
+        sess.bwrap_bin = str(state.get("bwrap_bin", "bwrap"))
+        root_str = state.get("root", "")
+        sess._root = Path(root_str) if root_str else None
+        sess._home = Path(os.path.expanduser("~")).resolve()
+        sess._created_cutoff_ns = int(state.get("created_cutoff_ns", 0))
+        sess.layers = [
+            _OverlayLayer(
+                target=Path(item["target"]),
+                upper=Path(item["upper"]),
+                work=Path(item["work"]),
+                session=Path(item["session"]) if item.get("session") else None,
+            )
+            for item in state.get("layers", ())
+        ]
+        sess._held_fingerprints = {
+            k: (EntryFingerprint.from_dict(v) if v is not None else None)
+            for k, v in (state.get("held_fingerprints") or {}).items()
+        }
+        return sess
 
     def _deepest_layer(self, path: Path) -> _OverlayLayer | None:
         matches = [layer for layer in self.layers if _within(path, layer.target)]

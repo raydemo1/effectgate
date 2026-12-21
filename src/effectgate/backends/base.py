@@ -71,6 +71,18 @@ class TransactionSession(ABC):
         """Return paths modified externally in the live workspace since session start."""
         return []
 
+    def capture_held_fingerprints(self, effects: Sequence[Effect]) -> None:
+        """Record exact live-disk fingerprints of `effects` when transitioning to HELD."""
+        return
+
+    def serialize_state(self, held_effects: Sequence[Effect] = ()) -> dict:
+        """Serialize staged session metadata so another process can approve/discard it."""
+        raise NotImplementedError(f"Backend {self.backend_name} does not support persisted held sessions")
+
+    @classmethod
+    def from_serialized(cls, state: dict, config: PolicyConfig) -> TransactionSession:
+        raise NotImplementedError(f"Backend {cls.backend_name} does not support persisted held sessions")
+
     @abstractmethod
     def apply(
         self,

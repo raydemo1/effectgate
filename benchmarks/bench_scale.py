@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from effectgate import EffectGate
 from effectgate.cas import WALManager
 from effectgate.git_probe import GitBaseline, check_saved_in_git_incremental
 
@@ -139,11 +141,62 @@ def run_benchmark(*, quick: bool = False) -> dict:
     }
 
 
+def run_e2e_scale(
+    *,
+    sizes: tuple[int, ...] = (100, 1000, 5000),
+    repeats: int = 5,
+    backend: str = "auto",
+) -> list[dict]:
+    """Measure honest end-to-end StageTimings across repo scales (cold vs warm repeat median)."""
+    rows: list[dict] = []
+    for n in sizes:
+        with tempfile.TemporaryDirectory(prefix=f"eg-e2e-{n}-") as tmp:
+            root = Path(tmp)
+            ws = root / "repo"
+            _build_repo(ws, num_files=n, num_dirty=0, num_commits=1)
+            with EffectGate(ws, state_dir=root / "state", backend=backend) as gate:
+                # Cold first run (includes GitBaseline.capture + sync).
+                cold = gate.run("true")
+                warm_runs = [gate.run("true") for _ in range(repeats)]
+                write_res = gate.run("echo '# bench' >> pkg_0/mod_0.py")
+                t_rb = time.perf_counter()
+                rb = gate.rollback(write_res.tx_id)
+                rb_ms = (time.perf_counter() - t_rb) * 1000.0
+                assert rb["state"] == "ROLLED_BACK"
+
+                rows.append({
+                    "files": n,
+                    "backend": gate.backend.name,
+                    "cold_true_total_ms": round(cold.timings.total_ms, 2),
+                    "cold_true_baseline_sync_ms": round(cold.timings.baseline_sync_ms, 2),
+                    "warm_true_median_total_ms": round(
+                        statistics.median(r.timings.total_ms for r in warm_runs), 2
+                    ),
+                    "warm_true_median_sync_ms": round(
+                        statistics.median(r.timings.baseline_sync_ms for r in warm_runs), 2
+                    ),
+                    "warm_true_median_exec_ms": round(
+                        statistics.median(r.timings.exec_ms for r in warm_runs), 2
+                    ),
+                    "warm_true_median_post_ms": round(
+                        statistics.median(r.timings.post_ms for r in warm_runs), 2
+                    ),
+                    "single_file_write_total_ms": round(write_res.timings.total_ms, 2),
+                    "rollback_ms": round(rb_ms, 2),
+                })
+    return rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--e2e", action="store_true", help="Run honest end-to-end StageTimings across 100/1000/5000 files")
+    parser.add_argument("--backend", default="auto")
     args = parser.parse_args()
-    print(json.dumps(run_benchmark(quick=args.quick), indent=2))
+    if args.e2e:
+        print(json.dumps(run_e2e_scale(backend=args.backend), indent=2))
+    else:
+        print(json.dumps(run_benchmark(quick=args.quick), indent=2))
     return 0
 
 

@@ -69,12 +69,25 @@ TOOL_DEFINITIONS = [
         },
     },
     {
+        "name": "tx_discard",
+        "description": "Discard a held transaction and clean up its staged files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tx_id": {"type": "string", "description": "Held transaction ID to discard."},
+                "decision": {"type": "string", "default": "Discarded via MCP"},
+            },
+            "required": ["tx_id"],
+        },
+    },
+    {
         "name": "tx_rollback",
-        "description": "Instantly roll back a previously committed transaction via the CAS Undo WAL.",
+        "description": "Roll back a previously committed transaction via the CAS Undo WAL (conflict-checked by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "tx_id": {"type": "string", "description": "Committed transaction ID to revert."},
+                "force": {"type": "boolean", "description": "Backup newer conflicting edits to CAS and force restore.", "default": False},
             },
             "required": ["tx_id"],
         },
@@ -140,8 +153,13 @@ class EffectGateMCPServer:
                     str(args["tx_id"]),
                     decision=str(args.get("decision", "Approved via MCP")),
                 )
+            elif name == "tx_discard":
+                payload = self.gate.discard(
+                    str(args["tx_id"]),
+                    decision=str(args.get("decision", "Discarded via MCP")),
+                )
             elif name == "tx_rollback":
-                payload = self.gate.rollback(str(args["tx_id"]))
+                payload = self.gate.rollback(str(args["tx_id"]), force=bool(args.get("force", False)))
             else:
                 return self._err(req_id, -32602, f"Unknown tool: {name}")
             return self._tool_text(req_id, payload, is_error=False)
@@ -187,7 +205,13 @@ class EffectGateMCPServer:
                 out_stream.flush()
 
 
-def run_mcp_stdio(workspace: str | Path, *, backend: str = "auto", allow_network: bool = False) -> None:
+def run_mcp_stdio(
+    workspace: str | Path,
+    *,
+    state_dir: str | Path | None = None,
+    backend: str = "auto",
+    allow_network: bool = False,
+) -> None:
     cfg = PolicyConfig(allow_network=allow_network)
-    with EffectGate(workspace, config=cfg, backend=backend) as gate:
+    with EffectGate(workspace, state_dir=state_dir, config=cfg, backend=backend) as gate:
         EffectGateMCPServer(gate).serve_stdio()

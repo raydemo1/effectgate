@@ -1,0 +1,12 @@
+{
+  "name": "effectgate",
+  "version": "0.2.0",
+  "description": "Effect-based transactional execution gate for AI coding agents — Copy-on-Write isolation, Git-recoverability policy, conflict-checked CAS Undo WAL, and human-in-the-loop approvals.",
+  "author": {
+    "name": "EffectGate"
+  },
+  "license": "MIT",
+  "keywords": ["sandbox", "transactions", "rollback", "mcp", "hooks", "safety"],
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills/"
+}

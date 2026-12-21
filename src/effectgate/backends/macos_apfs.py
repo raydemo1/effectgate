@@ -194,6 +194,41 @@ class MacOSAPFSSession(TransactionSession):
         if not keep:
             self.discard()
 
+    def serialize_state(self, held_effects: Sequence[Effect] = ()) -> dict:
+        planned = self._planned_effects if self._planned_effects is not None else ()
+        touched_rels: set[str] = set()
+        for e in (*planned, *held_effects):
+            if e.path != self.workspace and self.workspace in e.path.parents:
+                touched_rels.add(e.path.relative_to(self.workspace).as_posix())
+        base_subset = {
+            rel: self._base_index[rel].to_dict()
+            for rel in touched_rels
+            if rel in self._base_index
+        }
+        return {
+            "backend": self.backend_name,
+            "workspace": str(self.workspace),
+            "root": str(self._root) if self._root is not None else "",
+            "shadow": str(self.shadow),
+            "planned_effects": [e.to_dict() for e in planned],
+            "base_fingerprints": base_subset,
+        }
+
+    @classmethod
+    def from_serialized(cls, state: dict, config: PolicyConfig) -> MacOSAPFSSession:
+        sess = cls.__new__(cls)
+        sess.workspace = Path(state["workspace"]).resolve()
+        sess.config = config
+        root_str = state.get("root", "")
+        sess._root = Path(root_str) if root_str else None
+        sess.shadow = Path(state["shadow"])
+        sess._base_index = {
+            rel: EntryFingerprint.from_dict(fp)
+            for rel, fp in (state.get("base_fingerprints") or {}).items()
+        }
+        sess._planned_effects = tuple(Effect.from_dict(e) for e in state.get("planned_effects", ()))
+        return sess
+
     def discard(self) -> None:
         if self._root is not None and self._root.exists():
             shutil.rmtree(self._root, ignore_errors=True)

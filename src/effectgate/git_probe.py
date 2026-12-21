@@ -124,8 +124,23 @@ class GitBatchReader:
 
 
 def read_head_oid(workspace: Path) -> str:
-    if not (workspace / ".git").exists():
+    git_entry = workspace / ".git"
+    if not git_entry.exists():
         return ""
+    # Fast path: resolve `.git/HEAD` directly in pure Python (0 subprocesses).
+    if git_entry.is_dir():
+        try:
+            head_txt = (git_entry / "HEAD").read_text(encoding="utf-8").strip()
+            if head_txt.startswith("ref: "):
+                ref_path = git_entry / head_txt[5:].strip()
+                if ref_path.is_file():
+                    oid = ref_path.read_text(encoding="utf-8").strip()
+                    if len(oid) == 40:
+                        return oid
+            elif len(head_txt) == 40:
+                return head_txt
+        except OSError:
+            pass
     try:
         done = subprocess.run(
             ["git", "-C", str(workspace), "rev-parse", "--verify", "-q", "HEAD"],
@@ -278,11 +293,16 @@ def read_dirty_status(workspace: Path) -> tuple[dict[str, str], bool]:
     return dirty, True
 
 
-def read_staged_only_blobs(workspace: Path, *, max_file_bytes: int = 32 << 20) -> dict[str, str]:
+def read_staged_only_blobs(
+    workspace: Path,
+    *,
+    head_oid: str | None = None,
+    max_file_bytes: int = 32 << 20,
+) -> dict[str, str]:
     """Return `{rel_path: index_blob_oid}` for staged content that neither HEAD nor worktree holds."""
     if not (workspace / ".git").exists():
         return {}
-    head = read_head_oid(workspace)
+    head = head_oid if head_oid is not None else read_head_oid(workspace)
     if not head:
         return {}
     try:
@@ -354,6 +374,8 @@ class GitBaseline:
     _head_cache_bytes: int = field(default=0, repr=False)
     _batch_reader: GitBatchReader | None = field(default=None, repr=False)
     _max_head_cache_bytes: int = 32 << 20
+    _gitignore_sig: tuple[int, int] | None = field(default=None, repr=False)
+    _index_sig: tuple[int, int, str] | None = field(default=None, repr=False)
 
     @classmethod
     def capture(
@@ -374,7 +396,10 @@ class GitBaseline:
         unsaved = {rel: code for rel, code in dirty.items() if rel in sizes}
         tips = read_git_tips(root) if is_git else ()
         head = read_head_oid(root) if is_git else ""
-        staged_only = read_staged_only_blobs(root) if is_git else {}
+        staged_only = read_staged_only_blobs(root, head_oid=head) if is_git else {}
+        gi_sig = cls._stat_sig(root / ".gitignore")
+        idx_st = cls._stat_sig(root / ".git" / "index")
+        idx_sig = (idx_st[0], idx_st[1], head) if idx_st is not None else None
         return cls(
             workspace=root,
             valued=dict(sizes),
@@ -390,7 +415,17 @@ class GitBaseline:
             status_unknown=not ok,
             regenerable_dirs=regenerable_dirs,
             protected_ignore_patterns=tuple(protected_ignore_patterns),
+            _gitignore_sig=gi_sig,
+            _index_sig=idx_sig,
         )
+
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = os.lstat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     @classmethod
     def from_map(cls, workspace: str | Path, valued: Mapping[str, int], git_tips: Sequence[str] = ()) -> GitBaseline:
@@ -498,29 +533,43 @@ class GitBaseline:
             else:
                 self.unsaved_status[rel] = code
 
-        # Dynamically discover newly added protected ignored files (e.g. `.env`, `*.db`).
-        current_protected = discover_protected_ignored(
-            self.workspace,
-            regenerable_dirs=self.regenerable_dirs,
-            protected_ignore_patterns=self.protected_ignore_patterns,
-        )
-        for rel in current_protected:
-            if rel not in self.protected_assets:
-                full = self.workspace / rel
-                try:
-                    st = os.lstat(full)
-                except OSError:
-                    continue
-                self.protected_assets.add(rel)
-                if rel not in self.valued:
-                    self.valued[rel] = st.st_size
-                    self.total_files += 1
-                    self.total_bytes += st.st_size
-                    self._names_dirty = True
-                added += 1
+        # Re-scan ignored protected assets only when `.gitignore` changed; individual
+        # newly created `.env`/`*.db` files and deleted subtrees are checked in O(touched) by policy.
+        cur_gi_sig = self._stat_sig(self.workspace / ".gitignore")
+        if cur_gi_sig != self._gitignore_sig:
+            self._gitignore_sig = cur_gi_sig
+            current_protected = discover_protected_ignored(
+                self.workspace,
+                regenerable_dirs=self.regenerable_dirs,
+                protected_ignore_patterns=self.protected_ignore_patterns,
+            )
+            for rel in current_protected:
+                if rel not in self.protected_assets:
+                    full = self.workspace / rel
+                    try:
+                        st = os.lstat(full)
+                    except OSError:
+                        continue
+                    self.protected_assets.add(rel)
+                    if rel not in self.valued:
+                        self.valued[rel] = st.st_size
+                        self.total_files += 1
+                        self.total_bytes += st.st_size
+                        self._names_dirty = True
+                    added += 1
 
-        # Refresh staged-only index blobs (content only in `.git/index`).
-        self.staged_only_blobs = read_staged_only_blobs(self.workspace)
+        # Refresh staged-only index blobs only when staged entries exist in `dirty`.
+        has_staged = any(code[0] not in (" ", "?") for code in dirty.values())
+        if not has_staged:
+            self.staged_only_blobs = {}
+            idx_st = self._stat_sig(self.workspace / ".git" / "index")
+            self._index_sig = (idx_st[0], idx_st[1], self.head_oid) if idx_st is not None else None
+        else:
+            idx_st = self._stat_sig(self.workspace / ".git" / "index")
+            cur_idx_sig = (idx_st[0], idx_st[1], self.head_oid) if idx_st is not None else None
+            if head_changed or cur_idx_sig != self._index_sig or not self.staged_only_blobs:
+                self._index_sig = cur_idx_sig
+                self.staged_only_blobs = read_staged_only_blobs(self.workspace, head_oid=self.head_oid)
         return added, newly_committed
 
     def record_commit(

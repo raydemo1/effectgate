@@ -223,8 +223,15 @@ def create_server(gate: EffectGate, host: str = "127.0.0.1", port: int = 8765) -
     return ThreadingHTTPServer((host, port), make_handler(gate))
 
 
-def serve_ui(workspace: str | Path, *, host: str = "127.0.0.1", port: int = 8765, backend: str = "auto") -> None:
-    with EffectGate(workspace, backend=backend) as gate:
+def serve_ui(
+    workspace: str | Path,
+    *,
+    state_dir: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    backend: str = "auto",
+) -> None:
+    with EffectGate(workspace, state_dir=state_dir, backend=backend) as gate:
         server = create_server(gate, host=host, port=port)
         actual_port = server.server_address[1]
         print(f"EffectGate Control Plane listening at http://{host}:{actual_port} (workspace={gate.workspace})")

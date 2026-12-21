@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "effectgate"
 version = "0.2.0"
-description = "Effect-based transactional execution gate for AI coding agents — CoW isolation, git-recoverability policy, ACID CAS undo WAL, and MCP/Hook integration"
+description = "Effect-based transactional execution gate for AI coding agents — CoW isolation, git-recoverability policy, crash-recoverable CAS undo WAL, and MCP/Hook/Skill integration"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"

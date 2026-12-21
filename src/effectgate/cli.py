@@ -12,6 +12,13 @@ from .backends import diagnose_backends
 from .cas import WALManager
 from .gate import EffectGate, default_state_dir
 from .hooks import claude_settings_snippet, run_hook_stdio
+from .integrations import (
+    EFFECTGATE_SKILL_MD,
+    detect_integrations,
+    install_integration,
+    resolve_effectgate_invocation,
+    uninstall_integration,
+)
 from .mcp_server import run_mcp_stdio
 from .models import PolicyConfig
 from .web_ui import serve_ui
@@ -112,13 +119,53 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_sub_opts(p_log)
     p_log.add_argument("--limit", type=int, default=20)
 
+    p_held = sub.add_parser("held", help="List pending held transactions awaiting approval (read-only)")
+    _add_common_sub_opts(p_held)
+
+    p_insp = sub.add_parser("inspect", help="Inspect a held transaction or WAL record (read-only)")
+    _add_common_sub_opts(p_insp)
+    p_insp.add_argument("tx_id")
+
+    p_app = sub.add_parser("approve", help="Approve and apply a persisted held transaction")
+    _add_common_sub_opts(p_app)
+    p_app.add_argument("--decision", default="Approved via CLI")
+    p_app.add_argument("tx_id")
+
+    p_dis = sub.add_parser("discard", help="Discard a persisted held transaction")
+    _add_common_sub_opts(p_dis)
+    p_dis.add_argument("--decision", default="Discarded via CLI")
+    p_dis.add_argument("tx_id")
+
     p_rb = sub.add_parser("rollback", help="Roll back a committed transaction via CAS Undo WAL")
     _add_common_sub_opts(p_rb)
     p_rb.add_argument("--force", action="store_true", help="Backup conflicting edits to CAS and force restore")
     p_rb.add_argument("tx_id")
 
-    p_doc = sub.add_parser("doctor", help="Inspect host isolation backend capabilities")
+    p_doc = sub.add_parser("doctor", help="Inspect host isolation backends, held queue, and client integrations")
     _add_common_sub_opts(p_doc)
+
+    p_inst = sub.add_parser(
+        "install",
+        help="Install EffectGate plugin/hook/MCP/skill into Claude Code, Claude Desktop, Cursor, or Codex",
+    )
+    _add_common_sub_opts(p_inst)
+    p_inst.add_argument("target", choices=["claude-code", "claude-desktop", "cursor", "codex", "skill"])
+    p_inst.add_argument("--scope", default="project", choices=["project", "user"])
+    p_inst.add_argument("--mode", default="rewrite", choices=["rewrite", "intercept"])
+    p_inst.add_argument("--allow-network", action="store_true")
+    p_inst.add_argument("--no-skill", action="store_true", help="Skip installing the Agent SKILL.md")
+    p_inst.add_argument("--dest", default=None, help="Override destination file/directory path")
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview changes without writing files")
+
+    p_uninst = sub.add_parser("uninstall", help="Remove EffectGate integration entries from a client config")
+    _add_common_sub_opts(p_uninst)
+    p_uninst.add_argument("target", choices=["claude-code", "claude-desktop", "cursor", "codex", "skill"])
+    p_uninst.add_argument("--scope", default="project", choices=["project", "user"])
+    p_uninst.add_argument("--dest", default=None, help="Override destination file/directory path")
+    p_uninst.add_argument("--dry-run", action="store_true", help="Preview removals without writing files")
+
+    p_skill = sub.add_parser("skill", help="Print the bundled Agent SKILL.md to stdout")
+    _add_common_sub_opts(p_skill)
 
     p_mcp = sub.add_parser("mcp", help="Start stdio MCP server")
     _add_common_sub_opts(p_mcp)
@@ -147,14 +194,62 @@ def main(argv: list[str] | None = None) -> int:
     backend = args.backend or "auto"
 
     if args.subcommand == "doctor":
-        print(json.dumps(diagnose_backends(state_dir / "tx"), indent=2, ensure_ascii=False))
+        wal = WALManager(state_dir, ws)
+        cmd, prefix = resolve_effectgate_invocation()
+        git_ver = ""
+        try:
+            g = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5, check=False)
+            git_ver = g.stdout.strip()
+        except OSError:
+            git_ver = "unavailable"
+        report = {
+            "workspace": str(ws),
+            "state_dir": str(state_dir),
+            "python": sys.version.split()[0],
+            "git": git_ver,
+            "invocation": [cmd, *prefix],
+            "pending_held": len(wal.list_held_records()),
+            "backends": diagnose_backends(state_dir / "tx"),
+            "integrations": detect_integrations(ws),
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "skill":
+        sys.stdout.write(EFFECTGATE_SKILL_MD)
+        return 0
+
+    if args.subcommand == "install":
+        res = install_integration(
+            args.target,
+            workspace=ws,
+            scope=args.scope,
+            mode=args.mode,
+            allow_network=args.allow_network,
+            backend=backend,
+            with_skill=not args.no_skill,
+            dry_run=args.dry_run,
+            dest=Path(args.dest).resolve() if args.dest else None,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "uninstall":
+        res = uninstall_integration(
+            args.target,
+            workspace=ws,
+            scope=args.scope,
+            dry_run=args.dry_run,
+            dest=Path(args.dest).resolve() if args.dest else None,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
     if args.subcommand == "demo":
         return run_deterministic_demo(backend=backend)
 
     if args.subcommand == "mcp":
-        run_mcp_stdio(ws, backend=backend, allow_network=args.allow_network)
+        run_mcp_stdio(ws, state_dir=state_dir, backend=backend, allow_network=args.allow_network)
         return 0
 
     if args.subcommand == "hook":
@@ -164,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_hook_stdio(mode=args.mode, workspace=str(ws))
 
     if args.subcommand == "ui":
-        serve_ui(ws, host=args.host, port=args.port, backend=backend)
+        serve_ui(ws, state_dir=state_dir, host=args.host, port=args.port, backend=backend)
         return 0
 
     if args.subcommand == "log":
@@ -172,6 +267,56 @@ def main(argv: list[str] | None = None) -> int:
         wal = WALManager(state_dir, ws)
         print(json.dumps(wal.read_audit(limit=args.limit), indent=2, ensure_ascii=False))
         return 0
+
+    if args.subcommand == "held":
+        wal = WALManager(state_dir, ws)
+        items = [
+            {
+                "tx_id": rec["tx_id"],
+                "command": rec.get("command", ""),
+                "backend": rec.get("backend", ""),
+                "created_at": rec.get("created_at", 0.0),
+                "reasons": (rec.get("verdict") or {}).get("reasons", []),
+                "review_lines": rec.get("review_lines", []),
+            }
+            for rec in wal.list_held_records()
+        ]
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "inspect":
+        wal = WALManager(state_dir, ws)
+        held = wal.load_held(args.tx_id)
+        wal_rec = wal.load_wal(args.tx_id)
+        if held is None and wal_rec is None:
+            print(json.dumps({"error": f"Unknown transaction: {args.tx_id}"}, indent=2))
+            return 1
+        out = {
+            "held": {k: v for k, v in held.items() if k != "session_state"} if held else None,
+            "wal": wal_rec,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "approve":
+        with EffectGate(ws, state_dir=state_dir, backend=backend) as gate:
+            try:
+                rec = gate.approve(args.tx_id, decision=args.decision)
+            except KeyError as exc:
+                print(json.dumps({"error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+            return 0 if rec.get("approved") else 1
+
+    if args.subcommand == "discard":
+        with EffectGate(ws, state_dir=state_dir, backend=backend) as gate:
+            try:
+                rec = gate.discard(args.tx_id, decision=args.decision)
+            except KeyError as exc:
+                print(json.dumps({"error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+            return 0
 
     if args.subcommand == "rollback":
         with EffectGate(ws, state_dir=state_dir, backend=backend) as gate:
@@ -200,6 +345,13 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write("\n" + res.notice + "\n")
                 for line in res.review_lines:
                     sys.stderr.write("  " + line + "\n")
+                if res.state == "HELD":
+                    sys.stderr.write(
+                        f"\nHeld transaction: {res.tx_id}\n"
+                        f"  Approve: effectgate --workspace {ws} approve {res.tx_id}\n"
+                        f"  Discard: effectgate --workspace {ws} discard {res.tx_id}\n"
+                        f"  Web UI:  effectgate --workspace {ws} ui\n"
+                    )
         return res.returncode if res.state != "HELD" else 2
 
     return 0
