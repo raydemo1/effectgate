@@ -58,14 +58,14 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
    - Captures SHA-256 content-addressed pre-images (single-pass streaming write, no hash-then-reopen race) for every path in the write plan — including full subtrees of deleted or overlayfs opaque-replaced directories, directory permission changes (`chmod`), and explicitly granted directories outside the workspace (`grants=[...]`).
    - Serializes workspace commits/approvals/rollbacks across threads and processes via a workspace commit lock + `commit_log.jsonl`, and holds per-transaction advisory OS locks (`flock` / `msvcrt.locking`) + an in-process active registry so a concurrent reader/process never misidentifies a live `APPLYING` or `ROLLING_BACK` transaction as crashed.
    - Persists `HELD` transactions to `<state_dir>/held/<tx_id>.json` with exact live-disk fingerprints so a held command from a CLI / Claude Code hook can be inspected, approved, or discarded from a separate CLI invocation, MCP call, or Web UI — aborting safely if the user edited the held path in the meantime.
-   - Records `post_images` on commit. `rollback(tx_id)` checks all touched paths first and **refuses with `state="CONFLICT"`** if a user edited any file after commit (pass `--force` to back up conflicting current files to CAS before restoring).
+   - Records `post_images` on commit. Before removing a newly created directory, rollback checks the names, types, modes, file contents and link targets throughout its subtree. Pending directory deletions also use recursive fingerprints at approval. Conflicts stop ordinary rollback. Passing `--force` backs up conflicting paths, including their descendants, before restoring.
    - Persists `ROLLING_BACK` before mutating disk so an interrupted rollback completes cleanly on next recovery.
-   - Multi-phase `PARTIAL` approvals merge new pre-images without overwriting Phase 1's earlier pre-images.
+   - A `PARTIAL` approval checks the earlier phase for conflicts. The WAL keeps its original fingerprints and compensates only the unfinished phase if approval is interrupted.
 
 2. **HEAD-Aware Git Tracking & Incremental Checks (`src/effectgate/git_probe.py`)**
    - `HEAD` blob cache is keyed by immutable `(head_oid, rel_path)` via a persistent `git cat-file --batch` reader and refreshed whenever `HEAD` advances.
-   - Tracks staged-only index content (`git diff-index --cached HEAD`) so `git reset HEAD -- <file>` cannot silently drop staged changes absent from both `HEAD` and the working tree.
-   - Dynamically discovers newly created protected ignored files (`.env`, `*.db`, `*.sqlite`) created mid-session.
+   - Tracks staged-only content with `git diff --cached --raw`, including staged files whose working copies have been deleted. If Git status fails, modifications and deletions in the workspace require review.
+   - Checks the entire directory being removed for protected ignored files (`.env`, `*.db`, `*.sqlite`), including files created mid-session. The display count limit does not cap this check.
    - Uses pure-Python Git blob OID calculation + `git rev-list --objects --all --not <old_tips>` to verify newly stashed/committed files in `O(new_commits)` rather than scanning full repository history.
 
 3. **Fail-Closed Policy & Audit Redaction (`src/effectgate/policy.py`)**
@@ -80,7 +80,7 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 
 ## Plug-and-Play Integration (CLI, Desktop, Plugin, & Agent Skill)
 
-Install once, then wire EffectGate into your real CLI or desktop coding agent in a single command (all installers use atomic, idempotent JSON/TOML merges with `.bak` backups and support `--dry-run` and `uninstall`):
+Use `--dry-run` to preview changes. The installer validates Codex TOML before writing and refuses a conflicting hand-written server entry. It tracks shared Skill ownership in a local receipt beside the file. Uninstall preserves unmanaged or edited Skills and Skills still used by another client.
 
 ```bash
 pip install -e .
@@ -118,6 +118,9 @@ effectgate --workspace /path/to/repo uninstall claude-code --scope project
 # Run a command (exit code 2 when HELD; workspace remains untouched):
 effectgate --workspace /path/to/repo run -- git checkout -- app.py
 
+# Pass shell expressions as one quoted argument so the backend handles redirection.
+effectgate --workspace /path/to/repo run -- 'echo hello > report.txt'
+
 # Inspect pending held transactions from another terminal (read-only):
 effectgate --workspace /path/to/repo held
 effectgate --workspace /path/to/repo inspect <tx_id>
@@ -141,11 +144,11 @@ effectgate demo
 
 ## Verification & Benchmarks
 
-All suites execute real commands and assert against on-disk SHA-256 fingerprints:
+The regression suites combine real commands, on-disk checks and deterministic fault injection.
 
 | Verification Suite | Command | Scope |
 | :--- | :--- | :--- |
-| **Core, Consistency & Integration Suite** | `pytest -v` | 43 repo tests (+ 15 external consistency regressions verified 58/58 on WSL2 Linux `bubblewrap 0.13.1`) covering CAS WAL, live-apply & cross-process workspace locks, cross-process Hook→HELD→approve→rollback, grants WAL rollback, conflict-checked & crash-recoverable rollback, partial-approval WAL merge, concurrent IDE edit protection, HEAD cache invalidation, staged-only index edits, >64 MiB protected DB truncation, `.env` audit redaction, plugin/MCP/Skill installers, Web UI, and Linux overlayfs (`opaque` dir recovery, dir `chmod` undo, transactional `grants`, `/tmp` read-only workspace, `~/.ssh` masking) |
+| **Core, Consistency & Integration Suite** | `python -m pytest -v` | 64 tests covering WAL recovery, directory conflicts, partial approval, Git and protected assets, real Bash hook execution, installer ownership, MCP, Web UI and Linux overlayfs. Linux-specific cases require a working bubblewrap backend or Bash. |
 | **Crash-Consistency Chaos Harness** | `python -m benchmarks.chaos_crash` | 5/5 passed: Python exception injection at commit steps 1–4 + simulated `APPLYING` torn-file startup recovery (note: verifies Python exceptions and process-crash recovery, not physical power loss) |
 | **Adversarial & Incident Regression** | `python -m benchmarks.incidents` | 8/8 passed: Codex #6022, `.env`/`.db` deletion, `cat f f f` bloat, multi-step slow nibble, 25/150 submodule wipe, `.bak/` laundering, mid-session IDE edit sync, legit `git stash` allowed |
 | **Static Lint** | `ruff check src tests benchmarks` | 0 warnings / 0 errors |

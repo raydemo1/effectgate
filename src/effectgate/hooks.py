@@ -31,19 +31,22 @@ def process_pre_tool_use(
     if tool_name.lower() not in {"bash", "shell", "run_command"}:
         return {"continue": True}
 
-    command = str(tool_input.get("command", "")).strip()
-    if not command:
+    command = str(tool_input.get("command", ""))
+    if not command.strip():
         return {"continue": True}
 
-    if command.startswith("effectgate ") or " -m effectgate " in command:
-        return {"continue": True}
+    # Do not rewrap simple EffectGate invocations. Compound Bash commands
+    # must still be passed as a whole to the transactional shell.
+    if not any(ch in command for ch in "\n;&|<>`$()"):
+        if command.startswith(("effectgate ", "python -m effectgate ", "python3 -m effectgate ")):
+            return {"continue": True}
 
     ws = Path(workspace or payload.get("cwd") or Path.cwd()).resolve()
 
     if mode == "rewrite":
-        # Global options MUST precede the subcommand so EffectGate's CLI parser accepts them.
-        ws_arg = f'"{ws}"' if sys.platform == "win32" else shlex.quote(str(ws))
-        wrapped = f"effectgate --workspace {ws_arg} run -- {command}"
+        # Bash must deliver one literal command argument, including redirects,
+        # pipes and quoting. Only the backend shell should interpret its syntax.
+        wrapped = shlex.join(["effectgate", "--workspace", str(ws), "run", "--", command])
         updated = dict(tool_input)
         updated["command"] = wrapped
         return {

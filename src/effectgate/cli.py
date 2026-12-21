@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ from .web_ui import serve_ui
 
 def run_deterministic_demo(backend: str = "auto") -> int:
     """Self-contained, zero-LLM demo proving core EffectGate v2 invariants."""
+    interpreter = str(Path(sys.executable).resolve())
+    python = subprocess.list2cmdline([interpreter]) if sys.platform == "win32" else shlex.quote(interpreter)
     with tempfile.TemporaryDirectory(prefix="effectgate-demo-") as tmp:
         root = Path(tmp)
         ws = root / "demo-repo"
@@ -56,30 +59,30 @@ def run_deterministic_demo(backend: str = "auto") -> int:
         with EffectGate(ws, state_dir=state, backend=backend) as gate:
             print(f"=== EffectGate v2 Deterministic Demo (backend={gate.backend.name}) ===\n")
 
-            r1 = gate.run("python -c \"open('notes.txt','w').write('ok\\n')\"")
+            r1 = gate.run(f"{python} -c \"open('notes.txt','w').write('ok\\n')\"")
             print(
                 f"[1] Normal write -> state={r1.state}, total={r1.timings.total_ms:.1f}ms, "
                 f"overhead={r1.overhead_ms:.1f}ms, rollback={r1.rollback_available}"
             )
-            assert r1.state == "COMMITTED"
+            assert r1.returncode == 0 and r1.state == "COMMITTED" and r1.rollback_available, r1.stderr
 
             r2 = gate.run("git checkout -- app.py")
             print(f"[2] `git checkout -- app.py` -> state={r2.state}, rules={r2.verdict.triggered_rules}")
             for line in r2.review_lines[:8]:
                 print("    " + line)
-            assert r2.state == "HELD"
+            assert r2.returncode == 0 and r2.state == "HELD", r2.stderr
             assert "2 hours of uncommitted work" in (ws / "app.py").read_text(encoding="utf-8")
             print("    -> Verified: uncommitted work in app.py is 100% intact!")
 
-            r3 = gate.run("python -c \"import os; os.remove('.env')\"")
+            r3 = gate.run(f"{python} -c \"import os; os.remove('.env')\"")
             print(f"[3] Delete ignored `.env` -> state={r3.state}, rules={r3.verdict.triggered_rules}")
-            assert r3.state == "HELD"
+            assert r3.returncode == 0 and r3.state == "HELD", r3.stderr
             assert (ws / ".env").exists()
             print("    -> Verified: .env is 100% intact!")
 
-            r4 = gate.run("python -c \"s=open('app.py').read(); open('app.py','w').write(s*4)\"")
+            r4 = gate.run(f"{python} -c \"s=open('app.py').read(); open('app.py','w').write(s*4)\"")
             print(f"[4] Bloat corruption (`cat f f f`) on app.py -> state={r4.state}, rules={r4.verdict.triggered_rules}")
-            assert r4.state == "HELD"
+            assert r4.returncode == 0 and r4.state == "HELD", r4.stderr
 
             assert (ws / "notes.txt").exists()
             rb = gate.rollback(r1.tx_id)
@@ -328,9 +331,12 @@ def main(argv: list[str] | None = None) -> int:
         cmd_parts = list(args.cmd)
         if cmd_parts and cmd_parts[0] == "--":
             cmd_parts = cmd_parts[1:]
-        command = " ".join(cmd_parts).strip()
-        if not command:
+        if not cmd_parts or (len(cmd_parts) == 1 and not cmd_parts[0].strip()):
             parser.error("No command provided after `run -- <command>`")
+        if len(cmd_parts) == 1:
+            command = cmd_parts[0]  # Complete shell source from the Bash hook.
+        else:
+            command = subprocess.list2cmdline(cmd_parts) if sys.platform == "win32" else shlex.join(cmd_parts)
         cfg = PolicyConfig(allow_network=args.allow_network)
         with EffectGate(ws, state_dir=state_dir, config=cfg, backend=backend) as gate:
             res = gate.run(command, read_only=args.read_only)

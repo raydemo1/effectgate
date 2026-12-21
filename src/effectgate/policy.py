@@ -390,6 +390,7 @@ def decide_effects(
 
     losses: list[tuple[Effect, str, int, bool]] = []
     unverified_protected: list[str] = []
+    scan_errors: list[OSError] = []
 
     for effect in candidates:
         if effect.path == scope.workspace or effect.kind == "created":
@@ -424,20 +425,18 @@ def decide_effects(
             elif effect.lost_bytes > 0:
                 losses.append((effect, rel, min(effect.lost_bytes, size), False))
 
-        if effect.kind == "deleted" or effect.is_dir:
+        # A file can also replace an existing directory.
+        dir_full = scope.workspace / rel
+        removing_tree = dir_full.is_dir() and not dir_full.is_symlink()
+        if effect.kind == "deleted" or effect.is_dir or removing_tree:
             known_under = set(baseline.under(rel))
             for child_rel in known_under:
                 losses.append((effect, child_rel, baseline.valued[child_rel], True))
             # O(deleted_dir): also catch mid-session created protected ignored assets inside a deleted dir.
-            dir_full = scope.workspace / rel
-            if effect.kind == "deleted" and cfg.protected_ignore_patterns and dir_full.is_dir():
-                scanned = 0
-                for dirpath, dirnames, filenames in os.walk(dir_full):
-                    dirnames[:] = [d for d in dirnames if d not in cfg.regenerable_dirs]
+            if removing_tree and cfg.protected_ignore_patterns:
+                # The display count may be capped. An absence check may not.
+                for dirpath, _, filenames in os.walk(dir_full, onerror=scan_errors.append):
                     for fname in filenames:
-                        scanned += 1
-                        if scanned > cfg.early_stop_count * 4:
-                            break
                         child_abs = Path(dirpath) / fname
                         child_rel = child_abs.relative_to(scope.workspace).as_posix()
                         if child_rel not in known_under and matches_any_pattern(
@@ -445,8 +444,6 @@ def decide_effects(
                         ):
                             st_c = _lstat_or_none(child_abs)
                             losses.append((effect, child_rel, max(1, st_c.st_size if st_c else 1), True))
-                    if scanned > cfg.early_stop_count * 4:
-                        break
 
     whole_lost = [name for _, name, _, is_whole in losses if is_whole]
     moves = inspector.detect_relocations(whole_lost) if inspector is not None and whole_lost else {}
@@ -469,6 +466,13 @@ def decide_effects(
     lost_bytes = sum(item[2] for item in remaining)
 
     damage_reasons: list[str] = []
+
+    if baseline.status_unknown and any(e.kind != "created" for e in in_ws):
+        triggered_rules.append("git_status_unknown")
+        damage_reasons.append("cannot verify unsaved work because git status failed")
+    if scan_errors:
+        triggered_rules.append("protected_scan_incomplete")
+        damage_reasons.append("cannot verify all protected assets in the affected directory")
 
     if unverified_protected:
         triggered_rules.append("inspection_budget_exceeded")

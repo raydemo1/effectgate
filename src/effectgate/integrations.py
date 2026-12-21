@@ -10,6 +10,7 @@ Supports zero-friction integration with:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -269,18 +271,23 @@ def _format_codex_toml_block(entry: dict) -> str:
 
 def _update_codex_toml(path: Path, entry: dict | None, *, dry_run: bool = False) -> dict:
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    tomllib.loads(existing)
     marker_re = re.compile(
-        re.escape(_TOML_BEGIN) + r".*?" + re.escape(_TOML_END) + r"\n?",
-        flags=re.DOTALL,
+        "^" + re.escape(_TOML_BEGIN) + r"\n.*?^" + re.escape(_TOML_END) + r"$(?:\n)?",
+        flags=re.DOTALL | re.MULTILINE,
     )
     cleaned = marker_re.sub("", existing)
     if entry is not None:
+        servers = tomllib.loads(cleaned).get("mcp_servers", {})
+        if not isinstance(servers, dict) or "effectgate" in servers:
+            raise ValueError(f"Existing unmanaged MCP configuration in {path}; no changes written")
         block = _format_codex_toml_block(entry)
         sep = "" if (not cleaned or cleaned.endswith("\n\n")) else ("\n" if cleaned.endswith("\n") else "\n\n")
         new_text = cleaned + sep + block
     else:
         new_text = cleaned
 
+    tomllib.loads(new_text)
     changed = new_text != existing
     if not dry_run and changed:
         _atomic_write_text(path, new_text, backup=True)
@@ -292,30 +299,41 @@ def _update_codex_toml(path: Path, entry: dict | None, *, dry_run: bool = False)
     }
 
 
-def _install_skill_file(dest_file: Path, *, dry_run: bool = False) -> dict:
-    existing = dest_file.read_text(encoding="utf-8") if dest_file.exists() else ""
-    changed = existing != EFFECTGATE_SKILL_MD
-    if not dry_run and changed:
-        _atomic_write_text(dest_file, EFFECTGATE_SKILL_MD, backup=False)
-    return {
-        "path": str(dest_file),
-        "action": ("would_write" if dry_run else "written") if changed else "unchanged",
-        "changed": changed,
-    }
-
-
-def _remove_skill_file(dest_file: Path, *, dry_run: bool = False) -> dict:
-    if not dest_file.exists():
-        return {"path": str(dest_file), "action": "unchanged", "changed": False}
+def _update_skill_file(dest_file: Path, owner: str, *, install: bool, dry_run: bool) -> dict:
+    """Only manage files created here. Multiple project clients share one skill."""
+    receipt = dest_file.with_name(f".{dest_file.name}.effectgate.json")
+    result = {"path": str(dest_file), "action": "unchanged", "changed": False}
+    if dest_file.is_symlink() or receipt.is_symlink():
+        return {**result, "action": "preserved"}
+    record = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
+    owners = set(record.get("owners", []))
+    existing = dest_file.read_bytes() if dest_file.exists() else None
+    if existing is not None and hashlib.sha256(existing).hexdigest() != record.get("sha256"):
+        # Includes unmanaged existing files and local edits after installation.
+        return {**result, "action": "preserved"}
+    if install:
+        if owner in owners and existing is not None:
+            return result
+        owners.add(owner)
+        action = "would_write" if dry_run else "written"
+    else:
+        if owner not in owners:
+            return result
+        owners.remove(owner)
+        action = "would_remove" if dry_run else "removed"
     if not dry_run:
-        dest_file.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            dest_file.parent.rmdir()
-    return {
-        "path": str(dest_file),
-        "action": "would_remove" if dry_run else "removed",
-        "changed": True,
-    }
+        if owners:
+            if install and existing is None:
+                _atomic_write_text(dest_file, EFFECTGATE_SKILL_MD, backup=False)
+                record["sha256"] = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+            record["owners"] = sorted(owners)
+            _atomic_write_text(receipt, json.dumps(record), backup=False)
+        else:
+            dest_file.unlink(missing_ok=True)
+            receipt.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                dest_file.parent.rmdir()
+    return {"path": str(dest_file), "action": action, "changed": True}
 
 
 def install_integration(
@@ -351,7 +369,7 @@ def install_integration(
                 if scope == "project"
                 else (home / ".claude" / "skills" / "effectgate" / "SKILL.md")
             )
-            changes.append(_install_skill_file(skill_path, dry_run=dry_run))
+            changes.append(_update_skill_file(skill_path, target, install=True, dry_run=dry_run))
     elif target == "claude-desktop":
         cfg_path = dest if dest is not None else claude_desktop_config_path()
         changes.append(
@@ -368,7 +386,7 @@ def install_integration(
                 if scope == "project"
                 else (home / ".agents" / "skills" / "effectgate" / "SKILL.md")
             )
-            changes.append(_install_skill_file(skill_path, dry_run=dry_run))
+            changes.append(_update_skill_file(skill_path, target, install=True, dry_run=dry_run))
     elif target == "codex":
         toml_path = (ws / ".codex" / "config.toml") if scope == "project" else (home / ".codex" / "config.toml")
         changes.append(_update_codex_toml(toml_path, mcp_entry, dry_run=dry_run))
@@ -378,7 +396,7 @@ def install_integration(
                 if scope == "project"
                 else (home / ".codex" / "skills" / "effectgate" / "SKILL.md")
             )
-            changes.append(_install_skill_file(skill_path, dry_run=dry_run))
+            changes.append(_update_skill_file(skill_path, target, install=True, dry_run=dry_run))
     elif target == "skill":
         if dest is not None:
             skill_path = dest / "SKILL.md" if dest.is_dir() or dest.suffix.lower() != ".md" else dest
@@ -386,7 +404,7 @@ def install_integration(
             skill_path = ws / ".agents" / "skills" / "effectgate" / "SKILL.md"
         else:
             skill_path = home / ".agents" / "skills" / "effectgate" / "SKILL.md"
-        changes.append(_install_skill_file(skill_path, dry_run=dry_run))
+        changes.append(_update_skill_file(skill_path, target, install=True, dry_run=dry_run))
     else:
         raise ValueError(f"Unsupported install target: {target}")
 
@@ -423,7 +441,7 @@ def uninstall_integration(
             if scope == "project"
             else (home / ".claude" / "skills" / "effectgate" / "SKILL.md")
         )
-        changes.append(_remove_skill_file(skill_path, dry_run=dry_run))
+        changes.append(_update_skill_file(skill_path, target, install=False, dry_run=dry_run))
     elif target == "claude-desktop":
         cfg_path = dest if dest is not None else claude_desktop_config_path()
         if cfg_path.exists():
@@ -437,7 +455,7 @@ def uninstall_integration(
             if scope == "project"
             else (home / ".agents" / "skills" / "effectgate" / "SKILL.md")
         )
-        changes.append(_remove_skill_file(skill_path, dry_run=dry_run))
+        changes.append(_update_skill_file(skill_path, target, install=False, dry_run=dry_run))
     elif target == "codex":
         toml_path = (ws / ".codex" / "config.toml") if scope == "project" else (home / ".codex" / "config.toml")
         if toml_path.exists():
@@ -447,7 +465,7 @@ def uninstall_integration(
             if scope == "project"
             else (home / ".codex" / "skills" / "effectgate" / "SKILL.md")
         )
-        changes.append(_remove_skill_file(skill_path, dry_run=dry_run))
+        changes.append(_update_skill_file(skill_path, target, install=False, dry_run=dry_run))
     elif target == "skill":
         if dest is not None:
             skill_path = dest / "SKILL.md" if dest.is_dir() or dest.suffix.lower() != ".md" else dest
@@ -455,7 +473,7 @@ def uninstall_integration(
             skill_path = ws / ".agents" / "skills" / "effectgate" / "SKILL.md"
         else:
             skill_path = home / ".agents" / "skills" / "effectgate" / "SKILL.md"
-        changes.append(_remove_skill_file(skill_path, dry_run=dry_run))
+        changes.append(_update_skill_file(skill_path, target, install=False, dry_run=dry_run))
     else:
         raise ValueError(f"Unsupported uninstall target: {target}")
 

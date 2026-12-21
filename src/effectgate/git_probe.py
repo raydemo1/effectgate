@@ -287,7 +287,8 @@ def read_dirty_status(workspace: Path) -> tuple[dict[str, str], bool]:
         if len(entry) < 4:
             continue
         code, rel = entry[:2], entry[3:]
-        if code[1] == "D":
+        # MD and AD still have an index version, even with no working copy.
+        if code[1] == "D" and code[0] == " ":
             continue
         dirty[rel] = code
     return dirty, True
@@ -303,11 +304,14 @@ def read_staged_only_blobs(
     if not (workspace / ".git").exists():
         return {}
     head = head_oid if head_oid is not None else read_head_oid(workspace)
-    if not head:
-        return {}
+    # With an unborn HEAD, Git compares the index to the empty tree.
+    args = ["git", "-C", str(workspace), "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"]
+    if head:
+        args.append(head)
+    args.append("--")
     try:
         done = subprocess.run(
-            ["git", "-C", str(workspace), "diff-index", "--cached", "-z", head],
+            args,
             capture_output=True,
             timeout=15,
             check=False,
@@ -337,9 +341,7 @@ def read_staged_only_blobs(
         wt_path = workspace / rel
         try:
             st = os.lstat(wt_path)
-            if st.st_size > max_file_bytes:
-                continue
-            wt_oids = git_blob_oid_candidates(wt_path.read_bytes())
+            wt_oids = git_blob_oid_candidates(wt_path.read_bytes()) if st.st_size <= max_file_bytes else set()
         except OSError:
             wt_oids = set()
         if dst_oid not in wt_oids:
@@ -375,7 +377,6 @@ class GitBaseline:
     _batch_reader: GitBatchReader | None = field(default=None, repr=False)
     _max_head_cache_bytes: int = 32 << 20
     _gitignore_sig: tuple[int, int] | None = field(default=None, repr=False)
-    _index_sig: tuple[int, int, str] | None = field(default=None, repr=False)
 
     @classmethod
     def capture(
@@ -398,8 +399,6 @@ class GitBaseline:
         head = read_head_oid(root) if is_git else ""
         staged_only = read_staged_only_blobs(root, head_oid=head) if is_git else {}
         gi_sig = cls._stat_sig(root / ".gitignore")
-        idx_st = cls._stat_sig(root / ".git" / "index")
-        idx_sig = (idx_st[0], idx_st[1], head) if idx_st is not None else None
         return cls(
             workspace=root,
             valued=dict(sizes),
@@ -416,7 +415,6 @@ class GitBaseline:
             regenerable_dirs=regenerable_dirs,
             protected_ignore_patterns=tuple(protected_ignore_patterns),
             _gitignore_sig=gi_sig,
-            _index_sig=idx_sig,
         )
 
     @staticmethod
@@ -558,18 +556,12 @@ class GitBaseline:
                         self._names_dirty = True
                     added += 1
 
-        # Refresh staged-only index blobs only when staged entries exist in `dirty`.
+        # A worktree edit can make another staged blob unique without changing
+        # the index's size, timestamp or HEAD. Only skip the clean-index case.
         has_staged = any(code[0] not in (" ", "?") for code in dirty.values())
-        if not has_staged:
-            self.staged_only_blobs = {}
-            idx_st = self._stat_sig(self.workspace / ".git" / "index")
-            self._index_sig = (idx_st[0], idx_st[1], self.head_oid) if idx_st is not None else None
-        else:
-            idx_st = self._stat_sig(self.workspace / ".git" / "index")
-            cur_idx_sig = (idx_st[0], idx_st[1], self.head_oid) if idx_st is not None else None
-            if head_changed or cur_idx_sig != self._index_sig or not self.staged_only_blobs:
-                self._index_sig = cur_idx_sig
-                self.staged_only_blobs = read_staged_only_blobs(self.workspace, head_oid=self.head_oid)
+        self.staged_only_blobs = (
+            read_staged_only_blobs(self.workspace, head_oid=self.head_oid) if has_staged else {}
+        )
         return added, newly_committed
 
     def record_commit(

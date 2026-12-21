@@ -55,6 +55,7 @@ class _HeldEntry:
     review_lines: tuple[str, ...]
     commit_seq: int
     created_at: float
+    tree_digests: dict[str, str]
 
 
 class EffectGate:
@@ -269,6 +270,11 @@ class EffectGate:
                 if pending_hold:
                     final_state = "HELD"
                     session.capture_held_fingerprints(verdict.held)
+                    held_roots = tuple(e.path for e in verdict.held)
+                    trees = {
+                        key: self.wal.tree_digest(key)
+                        for key in session.expand_backup_dirs(held_roots)
+                    }
                     review_lines = format_review_lines(
                         verdict,
                         scope,
@@ -288,6 +294,7 @@ class EffectGate:
                         review_lines=review_lines,
                         commit_seq=cur_seq,
                         created_at=created_at,
+                        tree_digests=trees,
                     )
                     self.wal.save_held(
                         tx_id,
@@ -301,6 +308,7 @@ class EffectGate:
                             "verdict": verdict.to_dict(),
                             "scope": scope.to_dict(),
                             "session_state": session.serialize_state(verdict.held),
+                            "tree_digests": trees,
                         },
                     )
                 else:
@@ -408,6 +416,7 @@ class EffectGate:
             review_lines=tuple(disk.get("review_lines", ())),
             commit_seq=int(disk.get("commit_seq", 0)),
             created_at=float(disk.get("created_at", 0.0)),
+            tree_digests=disk.get("tree_digests", {}),
         )
 
     def list_held(self) -> list[dict]:
@@ -445,14 +454,28 @@ class EffectGate:
             entry = self._load_held_entry(tx_id)
             if entry is None:
                 raise KeyError(f"No held transaction: {tx_id}")
-            self._held.pop(tx_id, None)
-            self.wal.delete_held(tx_id)
-
+            roots = tuple(dict.fromkeys(e.path for e in entry.verdict.held))
             overlapped = self.wal.overlapping_committed_paths(
                 (e.path for e in entry.verdict.held), entry.commit_seq
             )
             if not overlapped:
                 overlapped = entry.session.check_external_conflicts(entry.verdict.held)
+            expand_dirs = entry.session.expand_backup_dirs(roots)
+            for key in set(expand_dirs) | entry.tree_digests.keys():
+                try:
+                    if entry.tree_digests.get(key) == self.wal.tree_digest(key):
+                        continue
+                except OSError:
+                    pass  # Missing or unreadable trees cannot be approved safely.
+                overlapped.append(self.workspace / key)
+            if entry.verdict.committed:
+                prior = self.wal.load_wal(tx_id)
+                if not prior or prior["state"] != "COMMITTED":
+                    overlapped.extend(e.path for e in entry.verdict.committed)
+                else:
+                    overlapped.extend(self.workspace / k for k in self.wal.post_commit_conflicts(prior))
+            self._held.pop(tx_id, None)
+            self.wal.delete_held(tx_id)
             if overlapped:
                 entry.session.discard()
                 sample = ", ".join(str(p) for p in overlapped[:3])
@@ -466,9 +489,7 @@ class EffectGate:
                 })
                 return {"tx_id": tx_id, "state": "DISCARDED", "approved": False, "message": msg}
 
-            roots = tuple(dict.fromkeys(e.path for e in entry.verdict.held))
             wal_keys = self._wal_keys(entry.verdict.held)
-            expand_dirs = entry.session.expand_backup_dirs(roots)
             final_verdict = approve_verdict(entry.verdict)
 
             if wal_keys or expand_dirs:
@@ -556,5 +577,5 @@ class EffectGate:
             if _within(e.path, self.workspace) and e.path != self.workspace:
                 keys.append(e.path.relative_to(self.workspace).as_posix())
             elif e.path != self.workspace:
-                keys.append(str(e.path.resolve()))
+                keys.append(str(e.path))
         return list(dict.fromkeys(keys))

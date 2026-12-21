@@ -250,7 +250,8 @@ class WALManager:
     def _normalize_wal_key(key: str) -> str:
         p = Path(key)
         if p.is_absolute():
-            return str(p.resolve())
+            # A link in a granted directory is an entry, not its referent.
+            return str(p)
         return key.strip("/")
 
     @contextlib.contextmanager
@@ -465,6 +466,29 @@ class WALManager:
             )
         return PreImage(rel_path=rel, kind="missing")
 
+    def tree_digest(self, key: str) -> str:
+        """Fingerprint all entries a recursive removal would affect, including empty dirs."""
+        digest = hashlib.sha256()
+
+        def visit(path: Path, rel: str) -> None:
+            st = path.lstat()
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                value = os.readlink(path)
+            elif stat.S_ISREG(mode):
+                value = _file_sha256(path)
+            elif stat.S_ISDIR(mode):
+                value = ""
+            else:
+                raise OSError(f"Cannot fingerprint special file: {path}")
+            digest.update(json.dumps([rel, mode, value]).encode("ascii"))
+            if stat.S_ISDIR(mode):
+                for child in sorted(path.iterdir(), key=lambda p: p.name):
+                    visit(child, f"{rel}/{child.name}")
+
+        visit(self._resolve_wal_path(key), "")
+        return digest.hexdigest()
+
     def capture_pre_images(
         self,
         rel_paths: Iterable[str],
@@ -493,22 +517,16 @@ class WALManager:
             if img.kind == "dir" and recurse:
                 full = self._resolve_wal_path(norm)
                 is_abs = Path(norm).is_absolute()
-                for dirpath, dirnames, filenames in os.walk(full):
-                    for child_name in (*dirnames, *filenames):
-                        child_abs = Path(dirpath) / child_name
-                        child_key = (
-                            str(child_abs.resolve())
-                            if is_abs
-                            else child_abs.relative_to(self.workspace).as_posix()
-                        )
-                        if child_key not in seen:
-                            _capture_one(child_key, recurse=True)
+                for child in full.iterdir():
+                    child_key = str(child) if is_abs else child.relative_to(self.workspace).as_posix()
+                    _capture_one(child_key, recurse=True)
 
-        for rel in rel_paths:
-            norm = self._normalize_wal_key(rel)
-            _capture_one(norm, recurse=(norm in expand_set))
+        # An explicit child entry must not hide its descendants from a
+        # subsequent recursive backup of the parent.
         for rel in expand_set:
             _capture_one(rel, recurse=True)
+        for rel in rel_paths:
+            _capture_one(rel, recurse=False)
         return images
 
     def wal_path(self, tx_id: str) -> Path:
@@ -543,20 +561,18 @@ class WALManager:
 
         existing = self.load_wal(tx_id)
         if existing is not None:
-            by_path = {item["rel_path"]: item for item in existing.get("pre_images", [])}
-            for img in new_images:
-                # Never overwrite Phase 1's earlier pre-image for the same path.
-                by_path.setdefault(img.rel_path, img.to_dict())
-            merged_pre = list(by_path.values())
-            phases = list(existing.get("phases", [existing.get("verdict", {})]))
-            phases.append(verdict_summary or {})
+            if existing["state"] != "COMMITTED":
+                raise RuntimeError(f"Cannot append to transaction in state {existing['state']}")
+            # Keep the previous commit intact until the next phase succeeds.
+            # Recovery of APPLYING must compensate only the interrupted phase.
             record = {
                 **existing,
                 "state": "APPLYING",
                 "updated_at": time.time(),
-                "verdict": verdict_summary or existing.get("verdict", {}),
-                "phases": phases,
-                "pre_images": merged_pre,
+                "pending_phase": {
+                    "verdict": verdict_summary or {},
+                    "pre_images": [img.to_dict() for img in new_images],
+                },
             }
         else:
             record = {
@@ -577,9 +593,22 @@ class WALManager:
         record = self.load_wal(tx_id)
         if record is None:
             record = {"tx_id": tx_id, "timestamp": time.time(), "pre_images": []}
-        pre_rels = [item["rel_path"] for item in record.get("pre_images", [])]
-        post_images = [self._snapshot_single(rel, store_blob=False).to_dict() for rel in pre_rels]
-        record["post_images"] = post_images
+        pending = record.pop("pending_phase", None)
+        phase = pending or record
+        before = {img["rel_path"]: img for img in record["pre_images"]}
+        after = {img["rel_path"]: img for img in record.get("post_images", [])}
+        for img in phase["pre_images"]:
+            rel = img["rel_path"]
+            before.setdefault(rel, img)
+            post = self._snapshot_single(rel, store_blob=False).to_dict()
+            if post["kind"] == "dir" and before[rel]["kind"] != "dir":
+                post["tree_digest"] = self.tree_digest(rel)
+            after[rel] = post
+        if pending:
+            record.setdefault("phases", [record["verdict"]]).append(pending["verdict"])
+            record["verdict"] = pending["verdict"]
+        record["pre_images"] = list(before.values())
+        record["post_images"] = list(after.values())
         record["state"] = "COMMITTED"
         record["updated_at"] = time.time()
         record.update(extra)
@@ -587,6 +616,8 @@ class WALManager:
         return record
 
     def mark_state(self, tx_id: str, state: TxState, **extra: object) -> dict:
+        if state == "COMMITTED":
+            return self.mark_committed(tx_id, **extra)
         path = self.wal_path(tx_id)
         if path.exists():
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -614,19 +645,29 @@ class WALManager:
         records.sort(key=lambda r: r.get("timestamp", 0.0), reverse=True)
         return records[:limit]
 
-    def _detect_post_commit_conflicts(self, record: dict) -> list[str]:
+    def post_commit_conflicts(self, record: dict) -> list[str]:
         """Compare live workspace against `post_images`; return paths modified after commit."""
         conflicts: list[str] = []
+        original = {img["rel_path"]: img["kind"] for img in record["pre_images"]}
         for item in record.get("post_images", []):
             expected = PreImage.from_dict(item)
-            actual = self._snapshot_single(expected.rel_path, store_blob=False)
+            try:
+                actual = self._snapshot_single(expected.rel_path, store_blob=False)
+                if actual.kind == expected.kind == "dir" and original.get(expected.rel_path) != "dir":
+                    # Old journals without a subtree digest cannot establish safe removal.
+                    if item.get("tree_digest") != self.tree_digest(expected.rel_path):
+                        conflicts.append(expected.rel_path)
+                        continue
+            except OSError:
+                conflicts.append(expected.rel_path)
+                continue
             if actual.kind != expected.kind:
+                conflicts.append(expected.rel_path)
+            elif actual.mode != expected.mode:
                 conflicts.append(expected.rel_path)
             elif expected.kind == "file" and actual.sha256 != expected.sha256:
                 conflicts.append(expected.rel_path)
             elif expected.kind == "symlink" and actual.link_target != expected.link_target:
-                conflicts.append(expected.rel_path)
-            elif expected.kind == "dir" and expected.mode is not None and actual.mode != expected.mode:
                 conflicts.append(expected.rel_path)
         return conflicts
 
@@ -671,7 +712,7 @@ class WALManager:
 
             # Version conflict check for clean committed transactions.
             if cur_state == "COMMITTED" and not force:
-                conflicts = self._detect_post_commit_conflicts(record)
+                conflicts = self.post_commit_conflicts(record)
                 if conflicts:
                     return {
                         **record,
@@ -686,9 +727,9 @@ class WALManager:
 
             if cur_state == "COMMITTED" and force:
                 # Safety backup of conflicting current files in CAS before overwriting.
-                conflicts = self._detect_post_commit_conflicts(record)
+                conflicts = self.post_commit_conflicts(record)
                 if conflicts:
-                    backup_imgs = self.capture_pre_images(conflicts, store_blobs=True)
+                    backup_imgs = self.capture_pre_images(conflicts, expand_dirs=conflicts, store_blobs=True)
                     record["force_backup_images"] = [img.to_dict() for img in backup_imgs]
 
             # Persist ROLLING_BACK before mutating disk so interruptions are recoverable.
@@ -696,7 +737,8 @@ class WALManager:
             record["updated_at"] = time.time()
             _atomic_write_json(self.wal_path(tx_id), record)
 
-            images = [PreImage.from_dict(item) for item in record.get("pre_images", [])]
+            phase = record.get("pending_phase", record)
+            images = [PreImage.from_dict(item) for item in phase["pre_images"]]
 
             # 1. Remove newly created paths deepest-first.
             created = sorted(
@@ -755,6 +797,11 @@ class WALManager:
             if mismatches:
                 raise RuntimeError("Rollback verification failed: " + "; ".join(mismatches[:5]))
 
+            if "pending_phase" in record:
+                del record["pending_phase"]
+                record.update(state="COMMITTED", updated_at=time.time())
+                _atomic_write_json(self.wal_path(tx_id), record)
+                return record
             return self.mark_state(tx_id, "ROLLED_BACK", rolled_back=True, rolled_back_at=time.time())
 
     def recover_incomplete(self) -> list[str]:

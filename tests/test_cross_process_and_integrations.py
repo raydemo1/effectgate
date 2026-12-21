@@ -74,14 +74,14 @@ def test_cross_process_hook_held_approve_rollback(git_repo: Path, tmp_path: Path
     })
     rewritten = hook_out["hookSpecificOutput"]["updatedInput"]["command"]
     assert "effectgate --workspace" in rewritten
-    assert "run -- git checkout -- app.py" in rewritten
+    assert shlex.split(rewritten)[-3:] == ["run", "--", "git checkout -- app.py"]
 
     # 2. Subprocess 1 runs the command -> HELD (exit code 2), file untouched on disk.
     r1 = _run_cli([
         "--workspace", str(git_repo),
         "--state-dir", str(state),
         "--backend", "shadow_snapshot",
-        "run", "--json", "--", "git", "checkout", "--", "app.py",
+        "run", "--json", "--", shlex.split(rewritten)[-1],
     ])
     assert r1.returncode == 2
     payload1 = json.loads(r1.stdout)

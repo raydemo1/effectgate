@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def test_claude_code_pre_tool_use_hook_rewrite(tmp_path: Path) -> None:
     )
     updated_cmd = out["hookSpecificOutput"]["updatedInput"]["command"]
     assert updated_cmd.startswith("effectgate --workspace ")
-    assert " run -- rm -rf src/" in updated_cmd
+    assert shlex.split(updated_cmd)[-3:] == ["run", "--", "rm -rf src/"]
     assert "PreToolUse" in claude_settings_snippet()["hooks"]
 
 
