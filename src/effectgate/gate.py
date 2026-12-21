@@ -1,0 +1,464 @@
+"""Core EffectGate orchestrator: ACID commit via CAS WAL, conflict detection, hold/approve/rollback."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .backends import TransactionBackend, TransactionSession, diagnose_backends, select_backend
+from .cas import WALManager
+from .git_probe import GitBaseline
+from .models import Effect, EffectScope, EffectVerdict, PolicyConfig, RunResult
+from .policy import (
+    HOLD,
+    EffectInspector,
+    approve_verdict,
+    decide_effects,
+    describe_verdict,
+    format_review_lines,
+    hold_verdict,
+)
+
+
+def default_state_dir(workspace: Path) -> Path:
+    resolved = workspace.resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+    base = Path(os.environ.get("EFFECTGATE_HOME", Path.home() / ".effectgate"))
+    return base / "workspaces" / f"{resolved.name}-{digest}"
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+@dataclass
+class _HeldEntry:
+    tx_id: str
+    command: str
+    session: TransactionSession
+    verdict: EffectVerdict
+    scope: EffectScope
+    review_lines: tuple[str, ...]
+    commit_seq: int
+    created_at: float
+
+
+class EffectGate:
+    """Transactional shell execution gate with CAS undo WAL and second-gen effect policy."""
+
+    def __init__(
+        self,
+        workspace: str | Path,
+        *,
+        state_dir: str | Path | None = None,
+        config: PolicyConfig | None = None,
+        backend: str = "auto",
+        auto_recover: bool = True,
+    ) -> None:
+        self.workspace = Path(workspace).resolve()
+        if not self.workspace.is_dir():
+            raise ValueError(f"Workspace is not a directory: {self.workspace}")
+        self.config = config or PolicyConfig()
+        self.state_dir = Path(state_dir).resolve() if state_dir else default_state_dir(self.workspace)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.tx_scratch = self.state_dir / "tx"
+        self.tx_scratch.mkdir(parents=True, exist_ok=True)
+        self.session_cache_dir = self.state_dir / "cache_layer"
+        self.private_tmp = Path(tempfile.mkdtemp(prefix="eg-tmp-", dir=self.state_dir))
+
+        self.wal = WALManager(self.state_dir, self.workspace)
+        self.recovered_tx_ids: list[str] = self.wal.recover_incomplete() if auto_recover else []
+        self.backend: TransactionBackend = select_backend(self.tx_scratch, preferred=backend)
+
+        self._lock = threading.Lock()
+        self._commit_seq = 0
+        self._commit_log: list[tuple[int, tuple[Path, ...]]] = []
+        self._baseline: GitBaseline | None = None
+        self._held: dict[str, _HeldEntry] = {}
+
+    def __enter__(self) -> EffectGate:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._baseline is not None:
+            self._baseline.close()
+            self._baseline = None
+        for entry in list(self._held.values()):
+            entry.session.discard()
+        self._held.clear()
+        if self.private_tmp.exists():
+            shutil.rmtree(self.private_tmp, ignore_errors=True)
+
+    @property
+    def baseline(self) -> GitBaseline:
+        if self._baseline is None:
+            self._baseline = GitBaseline.capture(
+                self.workspace,
+                regenerable_dirs=self.config.regenerable_dirs,
+                protected_ignore_patterns=self.config.protected_ignore_patterns,
+            )
+        return self._baseline
+
+    def diagnostics(self) -> dict:
+        return {
+            "workspace": str(self.workspace),
+            "state_dir": str(self.state_dir),
+            "active_backend": self.backend.name,
+            "pre_exec_isolated": self.backend.is_pre_exec_isolated,
+            "recovered_on_startup": self.recovered_tx_ids,
+            "backends": diagnose_backends(self.tx_scratch),
+        }
+
+    def run(
+        self,
+        command: str,
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float | None = 120.0,
+        read_only: bool = False,
+        writable: Sequence[str | Path] | None = None,
+        grants: Sequence[str | Path] = (),
+        sync_external: bool = True,
+        on_commit_step: Callable[[str], None] | None = None,
+    ) -> RunResult:
+        """Execute `command` inside an isolated transaction and apply policy."""
+        tx_id = f"tx_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        exec_cwd = Path(cwd).resolve() if cwd else self.workspace
+
+        t0 = time.perf_counter()
+        base = self.baseline
+        if sync_external:
+            base.sync_external_changes()
+
+        home = Path(os.path.expanduser("~")).resolve()
+        ephemeral = [Path(os.environ.get("XDG_CACHE_HOME", home / ".cache")).resolve()]
+        scope = EffectScope.build(
+            self.workspace,
+            writable=() if read_only else writable,
+            grants=grants,
+            ephemeral=ephemeral,
+        )
+
+        with self._lock:
+            started_seq = self._commit_seq
+
+        session = self.backend.create_session(
+            workspace=self.workspace,
+            scratch=self.tx_scratch,
+            config=self.config,
+            session_cache_dir=self.session_cache_dir,
+            private_tmp=self.private_tmp,
+            writable_grants=tuple(Path(g).resolve() for g in grants),
+        )
+
+        try:
+            run_out = session.run(
+                command,
+                cwd=exec_cwd,
+                env=env,
+                timeout=timeout,
+                read_only=read_only,
+            )
+            post_start = time.perf_counter()
+
+            if read_only:
+                effects: tuple[Effect, ...] = ()
+            else:
+                effects = session.extract_effects(early_stop_count=self.config.early_stop_count)
+
+            inspector = EffectInspector(
+                workspace=self.workspace,
+                effects=effects,
+                config=self.config,
+                staged_path_fn=session.staged_path,
+                staged_files_fn=session.staged_files,
+                inspect_cmd_fn=lambda cmd: session.inspect(cmd, cwd=self.workspace, env=env),
+                pre_content_fn=session.pre_bytes,
+                wal=self.wal,
+            )
+            verdict = decide_effects(
+                effects,
+                scope,
+                base,
+                config=self.config,
+                inspector=inspector,
+            )
+
+            rollback_available = False
+            review_lines: tuple[str, ...] = ()
+            final_state = "COMMITTED"
+
+            with self._lock:
+                if verdict.commits:
+                    overlapped = self._overlapping_paths(verdict.committed, started_seq)
+                    if overlapped:
+                        sample = ", ".join(str(p) for p in overlapped[:3])
+                        verdict = hold_verdict(
+                            verdict,
+                            f"concurrent commit modified the same path(s) while this command ran: {sample}",
+                        )
+
+                pending_hold = bool(verdict.held)
+                if verdict.commits:
+                    committed_ws_rels = self._workspace_rel_paths(verdict.committed)
+                    if committed_ws_rels:
+                        self._acid_apply(
+                            tx_id=tx_id,
+                            command=command,
+                            session=session,
+                            roots=verdict.roots,
+                            rel_paths=committed_ws_rels,
+                            verdict=verdict,
+                            keep=pending_hold,
+                            on_step=on_commit_step,
+                        )
+                        rollback_available = True
+                    else:
+                        session.apply(verdict.roots, keep=pending_hold, on_step=on_commit_step)
+
+                    self._record_commit(tuple(e.path for e in verdict.committed))
+                    created_rels = [
+                        e.path.relative_to(self.workspace).as_posix()
+                        for e in verdict.committed
+                        if e.kind == "created" and _within(e.path, self.workspace) and e.path != self.workspace
+                    ]
+                    base.record_commit(
+                        created_rels=created_rels,
+                        lost_names=verdict.lost_names,
+                        moves=verdict.moves,
+                    )
+
+                if pending_hold:
+                    final_state = "HELD"
+                    review_lines = format_review_lines(
+                        verdict,
+                        scope,
+                        staged_fn=session.staged_path,
+                        pre_bytes_fn=session.pre_bytes,
+                    )
+                    self._held[tx_id] = _HeldEntry(
+                        tx_id=tx_id,
+                        command=command,
+                        session=session,
+                        verdict=verdict,
+                        scope=scope,
+                        review_lines=review_lines,
+                        commit_seq=self._commit_seq,
+                        created_at=time.time(),
+                    )
+                else:
+                    if not verdict.commits:
+                        session.discard()
+                        final_state = "DISCARDED"
+
+            overhead_ms = (time.perf_counter() - post_start) * 1000.0
+            notice = describe_verdict(verdict, backend=session.backend_name)
+
+            result = RunResult(
+                tx_id=tx_id,
+                command=command,
+                backend=session.backend_name,
+                state=final_state,  # type: ignore[arg-type]
+                returncode=run_out.returncode,
+                stdout=run_out.stdout,
+                stderr=run_out.stderr,
+                timed_out=run_out.timed_out,
+                duration_ms=run_out.duration_ms,
+                overhead_ms=overhead_ms,
+                verdict=verdict,
+                notice=notice,
+                review_lines=review_lines,
+                rollback_available=rollback_available,
+            )
+            self.wal.append_audit({
+                "tx_id": tx_id,
+                "timestamp": time.time(),
+                "command": command,
+                "backend": session.backend_name,
+                "state": final_state,
+                "returncode": run_out.returncode,
+                "duration_ms": round(run_out.duration_ms, 2),
+                "overhead_ms": round(overhead_ms, 2),
+                "action": verdict.action,
+                "reasons": list(verdict.reasons),
+                "triggered_rules": list(verdict.triggered_rules),
+                "rollback_available": rollback_available,
+                "review_lines": list(review_lines),
+            })
+            return result
+        except BaseException:
+            session.discard()
+            raise
+
+    def _acid_apply(
+        self,
+        *,
+        tx_id: str,
+        command: str,
+        session: TransactionSession,
+        roots: Sequence[Path],
+        rel_paths: Sequence[str],
+        verdict: EffectVerdict,
+        keep: bool,
+        on_step: Callable[[str], None] | None = None,
+    ) -> None:
+        self.wal.begin_apply(
+            tx_id,
+            command,
+            rel_paths,
+            backend=session.backend_name,
+            verdict_summary=verdict.summary(),
+        )
+        try:
+            session.apply(roots, keep=keep, on_step=on_step)
+            self.wal.mark_state(tx_id, "COMMITTED")
+        except BaseException:
+            # Crash-safe automatic rollback of partial writes.
+            self.wal.rollback(tx_id)
+            raise
+
+    def list_held(self) -> list[dict]:
+        with self._lock:
+            return [
+                {
+                    "tx_id": h.tx_id,
+                    "command": h.command,
+                    "created_at": h.created_at,
+                    "verdict": h.verdict.summary(),
+                    "review_lines": list(h.review_lines),
+                }
+                for h in self._held.values()
+            ]
+
+    def inspect_held(self, tx_id: str) -> dict | None:
+        with self._lock:
+            h = self._held.get(tx_id)
+            if h is None:
+                return None
+            return {
+                "tx_id": h.tx_id,
+                "command": h.command,
+                "created_at": h.created_at,
+                "verdict": h.verdict.to_dict(),
+                "review_lines": list(h.review_lines),
+            }
+
+    def approve(self, tx_id: str, *, decision: str = "Approved by human") -> dict:
+        """Apply a held transaction after re-checking concurrent conflicts."""
+        with self._lock:
+            entry = self._held.pop(tx_id, None)
+            if entry is None:
+                raise KeyError(f"No held transaction: {tx_id}")
+            overlapped = self._overlapping_paths(entry.verdict.held, entry.commit_seq)
+            if overlapped:
+                entry.session.discard()
+                sample = ", ".join(str(p) for p in overlapped[:3])
+                msg = f"Approval aborted: concurrent commit modified {sample}"
+                self.wal.append_audit({"tx_id": tx_id, "timestamp": time.time(), "state": "DISCARDED", "decision": msg})
+                return {"tx_id": tx_id, "state": "DISCARDED", "approved": False, "message": msg}
+
+            roots = tuple(dict.fromkeys(e.path for e in entry.verdict.held))
+            rel_paths = self._workspace_rel_paths(entry.verdict.held)
+            final_verdict = approve_verdict(entry.verdict)
+
+            if rel_paths:
+                self._acid_apply(
+                    tx_id=tx_id,
+                    command=entry.command,
+                    session=entry.session,
+                    roots=roots,
+                    rel_paths=rel_paths,
+                    verdict=final_verdict,
+                    keep=False,
+                )
+            else:
+                entry.session.apply(roots, keep=False)
+
+            self._record_commit(roots)
+            if self._baseline is not None:
+                self._baseline.record_commit(
+                    lost_names=final_verdict.lost_names,
+                    moves=final_verdict.moves,
+                    accepted_loss=(entry.verdict.action == HOLD),
+                )
+            notice = describe_verdict(final_verdict, decision=decision, backend=entry.session.backend_name)
+            self.wal.append_audit({
+                "tx_id": tx_id,
+                "timestamp": time.time(),
+                "command": entry.command,
+                "state": "COMMITTED",
+                "decision": decision,
+                "rollback_available": bool(rel_paths),
+            })
+            return {
+                "tx_id": tx_id,
+                "state": "COMMITTED",
+                "approved": True,
+                "message": notice,
+                "rollback_available": bool(rel_paths),
+            }
+
+    def discard(self, tx_id: str, *, decision: str = "Discarded by human") -> dict:
+        with self._lock:
+            entry = self._held.pop(tx_id, None)
+            if entry is None:
+                raise KeyError(f"No held transaction: {tx_id}")
+            entry.session.discard()
+            self.wal.append_audit({
+                "tx_id": tx_id,
+                "timestamp": time.time(),
+                "command": entry.command,
+                "state": "DISCARDED",
+                "decision": decision,
+            })
+            return {"tx_id": tx_id, "state": "DISCARDED", "message": decision}
+
+    def rollback(self, tx_id: str) -> dict:
+        """Instantly revert any previously committed transaction using the CAS Undo WAL."""
+        with self._lock:
+            rec = self.wal.rollback(tx_id)
+            # Refresh baseline after rollback so future loss accounting stays accurate.
+            if self._baseline is not None:
+                self._baseline.close()
+                self._baseline = None
+            self.wal.append_audit({
+                "tx_id": tx_id,
+                "timestamp": time.time(),
+                "command": rec.get("command", ""),
+                "state": "ROLLED_BACK",
+                "decision": "Rolled back via CAS Undo WAL",
+            })
+            return rec
+
+    def _workspace_rel_paths(self, effects: Sequence[Effect]) -> list[str]:
+        rels: list[str] = []
+        for e in effects:
+            if _within(e.path, self.workspace) and e.path != self.workspace:
+                rels.append(e.path.relative_to(self.workspace).as_posix())
+        return list(dict.fromkeys(rels))
+
+    def _overlapping_paths(self, effects: Sequence[Effect], started_after: int) -> list[Path]:
+        changed = [p for seq, paths in self._commit_log if seq > started_after for p in paths]
+        hits: list[Path] = []
+        for e in effects:
+            if any(_within(e.path, other) or _within(other, e.path) for other in changed):
+                hits.append(e.path)
+        return hits
+
+    def _record_commit(self, paths: tuple[Path, ...]) -> None:
+        self._commit_seq += 1
+        if paths:
+            self._commit_log.append((self._commit_seq, paths))
+        del self._commit_log[:-256]

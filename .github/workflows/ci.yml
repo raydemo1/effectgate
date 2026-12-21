@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install EffectGate
+        run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check src tests benchmarks
+      - name: Run full test suite (including Linux overlayfs if userns allowed)
+        run: pytest -v
+      - name: Run crash-consistency chaos harness
+        run: python -m benchmarks.chaos_crash
+      - name: Run multi-scale benchmark smoke
+        run: python -m benchmarks.bench_scale --quick
+
+  windows-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install EffectGate
+        run: pip install -e ".[dev]"
+      - name: Run cross-platform test suite
+        run: pytest -v -m "not linux_overlay and not macos_apfs"
+      - name: Run crash-consistency chaos harness
+        run: python -m benchmarks.chaos_crash
