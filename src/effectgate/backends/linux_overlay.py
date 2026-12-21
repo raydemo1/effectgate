@@ -1,21 +1,22 @@
 """Linux bubblewrap + unprivileged overlayfs CoW backend.
 
-Key architectural upgrades over naive overlayfs wrappers:
-1. Default read-only `$HOME` (with session-private `~/.cache` overlay) unless
-   `config.permissive_home=True` — eliminates an entire kernel mount and prevents
-   100k-file walks on accidental `rm -rf ~/`.
-2. Default read-side secret masking (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`,
-   `~/.docker/config.json`, etc.) mounted as empty tmpfs or `/dev/null`.
-3. Policy-aware early-stop effect extraction: caps subtree counting at
-   `early_stop_count` (default 256) instead of 100,000 `lstat()` calls.
-4. Read-only fast path: skips overlay mounting altogether when `read_only=True`.
-5. Fault-injection hook (`on_step`) in `apply()` for deterministic crash testing.
+Hardening fixes:
+1. Opaque directory replacement: `expand_backup_dirs()` reports every opaque or
+   replaced directory so WAL backs up the entire subtree before `_apply_tree`
+   removes the lower directory.
+2. Directory metadata tracking: mode-only changes (`chmod 700 sub`) emit a
+   `metadata_only=True` Effect so WAL captures and restores original directory modes.
+3. Transactional grants: explicit `writable_grants` are mounted as CoW overlay
+   layers (not raw `--bind`), so a `HOLD` verdict keeps granted-directory writes
+   staged and untouched on disk.
+4. Read-only `/tmp` workspaces: when `read_only=True`, the workspace is mounted
+   via `--ro-bind` AFTER `/tmp` masking so workspaces under `/tmp` stay visible.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
-import hashlib
 import os
 import shutil
 import stat
@@ -73,10 +74,8 @@ def _remove_tree(path: Path) -> None:
         for name in dirnames:
             child = os.path.join(dirpath, name)
             if not os.path.islink(child):
-                try:
+                with contextlib.suppress(OSError):
                     os.chmod(child, 0o700)
-                except OSError:
-                    pass
     shutil.rmtree(path)
 
 
@@ -105,7 +104,6 @@ def _strip_overlay_xattrs(path: Path) -> None:
 
 
 def _bounded_tree_size(path: Path, cap: int) -> tuple[int, int]:
-    """Count files and bytes under `path`, stopping immediately at `cap`."""
     st = _lstat(path)
     if st is None:
         return 0, 0
@@ -135,9 +133,7 @@ def _streaming_same_file(a: Path, b: Path, max_bytes: int) -> bool:
     if st_a is None or st_b is None or st_a.st_size != st_b.st_size:
         return False
     if st_a.st_size > max_bytes:
-        # Large untouched file copied up by chmod/touch: compare head + tail + mid samples.
         return False
-    h1, h2 = hashlib.sha256(), hashlib.sha256()
     with open(a, "rb") as fa, open(b, "rb") as fb:
         while True:
             ca, cb = fa.read(_HASH_CHUNK), fb.read(_HASH_CHUNK)
@@ -145,11 +141,11 @@ def _streaming_same_file(a: Path, b: Path, max_bytes: int) -> bool:
                 return False
             if not ca:
                 return True
-            h1.update(ca)
-            h2.update(cb)
 
 
-def _same_entry(upper: Path, upper_st: os.stat_result, lower: Path, lower_st: os.stat_result, max_bytes: int) -> bool:
+def _same_entry(
+    upper: Path, upper_st: os.stat_result, lower: Path, lower_st: os.stat_result, max_bytes: int
+) -> bool:
     if stat.S_IFMT(upper_st.st_mode) != stat.S_IFMT(lower_st.st_mode):
         return False
     if stat.S_IMODE(upper_st.st_mode) != stat.S_IMODE(lower_st.st_mode):
@@ -192,13 +188,18 @@ def walk_overlay_effects(
                 _, lost = _bounded_tree_size(lower, early_stop_count)
                 found.append(Effect(lower, "modified", True, files, lost))
                 continue
-            if _is_opaque(upper):
+            opaque = _is_opaque(upper)
+            if opaque:
                 for child in os.scandir(lower):
                     if _lstat(upper / child.name) is None:
                         cpath = Path(child.path)
                         cst = _lstat(cpath)
                         files, size = _bounded_tree_size(cpath, early_stop_count)
-                        found.append(Effect(cpath, "deleted", bool(cst and stat.S_ISDIR(cst.st_mode)), files, size))
+                        found.append(
+                            Effect(cpath, "deleted", bool(cst and stat.S_ISDIR(cst.st_mode)), files, size)
+                        )
+            elif stat.S_IMODE(st.st_mode) != stat.S_IMODE(lower_st.st_mode):
+                found.append(Effect(lower, "modified", True, 0, 0, metadata_only=True))
             walk_overlay_effects(
                 upper,
                 lower,
@@ -218,6 +219,27 @@ def walk_overlay_effects(
             found.append(Effect(lower, "modified", False, 1, max(0, shrink)))
 
 
+def _collect_opaque_dirs(upper_dir: Path, lower_dir: Path, out: list[Path]) -> None:
+    """Find every directory in `upper_dir` that will trigger a full-tree replacement on apply."""
+    for entry in os.scandir(upper_dir):
+        upper = Path(entry.path)
+        lower = lower_dir / entry.name
+        st = entry.stat(follow_symlinks=False)
+        lower_st = _lstat(lower)
+        if _is_whiteout(st):
+            if lower_st is not None and stat.S_ISDIR(lower_st.st_mode):
+                out.append(lower)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if lower_st is not None and stat.S_ISDIR(lower_st.st_mode):
+                if _is_opaque(upper):
+                    out.append(lower)
+                else:
+                    _collect_opaque_dirs(upper, lower, out)
+        elif lower_st is not None and stat.S_ISDIR(lower_st.st_mode):
+            out.append(lower)
+
+
 def build_bwrap_argv(
     command: str,
     *,
@@ -228,6 +250,7 @@ def build_bwrap_argv(
     private_tmp: Path | None = None,
     overlays: Sequence[tuple[Path, Path, Path, Path | None]] = (),
     ro_views: Sequence[tuple[Path, tuple[Path, ...]]] = (),
+    ro_binds: Sequence[Path] = (),
     write_binds: Sequence[Path] = (),
     secret_masks: Sequence[tuple[Path, bool]] = (),
 ) -> list[str]:
@@ -249,7 +272,9 @@ def build_bwrap_argv(
     else:
         argv += ["--tmpfs", "/tmp"]
 
-    # Mount parent overlays before child overlays.
+    for target in sorted(ro_binds, key=lambda p: len(p.parts)):
+        argv += ["--ro-bind", str(target), str(target)]
+
     for target, upper, work, session_layer in sorted(overlays, key=lambda item: len(item[0].parts)):
         argv += ["--overlay-src", str(target)]
         if session_layer is not None:
@@ -265,7 +290,6 @@ def build_bwrap_argv(
     for directory in write_binds:
         argv += ["--bind", str(directory), str(directory)]
 
-    # Read-side secret masking: applied LAST so secrets under $HOME or / stay masked.
     for secret_path, is_dir in secret_masks:
         if is_dir:
             argv += ["--tmpfs", str(secret_path)]
@@ -315,7 +339,6 @@ class LinuxOverlaySession(TransactionSession):
         self.workspace = workspace.resolve()
         self.config = config
         self.private_tmp = private_tmp
-        self.writable_grants = tuple(Path(p).resolve() for p in writable_grants)
         self.bwrap_bin = bwrap_bin
         scratch.mkdir(parents=True, exist_ok=True)
         self._root: Path | None = Path(tempfile.mkdtemp(prefix="eg-tx-", dir=scratch))
@@ -323,13 +346,34 @@ class LinuxOverlaySession(TransactionSession):
         self._home = Path(os.path.expanduser("~")).resolve()
 
         targets: list[tuple[Path, Path | None]] = [(self.workspace, None)]
+        seen_targets: set[Path] = {self.workspace}
+
+        # Mount explicit writable grants as CoW overlays so HELD verdicts never leak to disk.
+        for grant in writable_grants:
+            resolved = Path(grant).resolve()
+            if resolved.is_dir() and resolved not in seen_targets:
+                targets.append((resolved, None))
+                seen_targets.add(resolved)
+
         if session_cache_dir is not None:
             cache_target = Path(os.environ.get("XDG_CACHE_HOME", self._home / ".cache")).resolve()
-            if cache_target.exists() and not _within(cache_target, self.workspace) and not _within(self.workspace, cache_target):
+            if (
+                cache_target.exists()
+                and cache_target not in seen_targets
+                and not _within(cache_target, self.workspace)
+                and not _within(self.workspace, cache_target)
+            ):
                 session_cache_dir.mkdir(parents=True, exist_ok=True)
                 targets.append((cache_target, session_cache_dir.resolve()))
-        if config.permissive_home and self._home != self.workspace and not _within(self._home, self.workspace):
+                seen_targets.add(cache_target)
+
+        if (
+            config.permissive_home
+            and self._home not in seen_targets
+            and not _within(self._home, self.workspace)
+        ):
             targets.append((self._home, None))
+            seen_targets.add(self._home)
 
         for idx, (target, sess) in enumerate(targets):
             upper = self._root / f"{idx}.upper"
@@ -350,7 +394,12 @@ class LinuxOverlaySession(TransactionSession):
         timeout: float | None = None,
         read_only: bool = False,
     ) -> BackendRun:
-        overlays = () if read_only else tuple((l.target, l.upper, l.work, l.session) for l in self.layers)
+        if read_only:
+            overlays: tuple[tuple[Path, Path, Path, Path | None], ...] = ()
+            ro_binds: tuple[Path, ...] = (self.workspace,)
+        else:
+            overlays = tuple((layer.target, layer.upper, layer.work, layer.session) for layer in self.layers)
+            ro_binds = ()
         argv = build_bwrap_argv(
             command,
             cwd=cwd,
@@ -358,7 +407,7 @@ class LinuxOverlaySession(TransactionSession):
             allow_network=self.config.allow_network,
             private_tmp=self.private_tmp,
             overlays=overlays,
-            write_binds=() if read_only else self.writable_grants,
+            ro_binds=ro_binds,
             secret_masks=self._secret_masks(),
         )
         run_env = dict(env if env is not None else os.environ)
@@ -395,8 +444,8 @@ class LinuxOverlaySession(TransactionSession):
         timeout: float = 30.0,
     ) -> tuple[int, str, str]:
         views = tuple(
-            (l.target, (*( (l.session,) if l.session else () ), l.upper))
-            for l in self.layers
+            (layer.target, (*((layer.session,) if layer.session else ()), layer.upper))
+            for layer in self.layers
         )
         argv = build_bwrap_argv(
             command,
@@ -434,9 +483,24 @@ class LinuxOverlaySession(TransactionSession):
             )
         return tuple(found)
 
+    def expand_backup_dirs(self, roots: Sequence[Path]) -> tuple[str, ...]:
+        """Return workspace-relative directories whose entire subtree will be removed/replaced."""
+        selected = tuple(Path(r).resolve() for r in roots)
+        dirs: list[Path] = []
+        for layer in self.layers:
+            if layer.target != self.workspace:
+                continue
+            _collect_opaque_dirs(layer.upper, layer.target, dirs)
+        rels: list[str] = []
+        for d in dirs:
+            if _within(d, self.workspace) and d != self.workspace:
+                if any(_within(d, r) or _within(r, d) for r in selected):
+                    rels.append(d.relative_to(self.workspace).as_posix())
+        return tuple(dict.fromkeys(rels))
+
     def _deepest_layer(self, path: Path) -> _OverlayLayer | None:
-        matches = [l for l in self.layers if _within(path, l.target)]
-        return max(matches, key=lambda l: len(l.target.parts)) if matches else None
+        matches = [layer for layer in self.layers if _within(path, layer.target)]
+        return max(matches, key=lambda layer: len(layer.target.parts)) if matches else None
 
     def staged_path(self, real_path: Path) -> Path | None:
         layer = self._deepest_layer(real_path)
@@ -549,23 +613,23 @@ def _apply_tree(
         if stat.S_ISDIR(st.st_mode):
             if lower_st is not None and stat.S_ISDIR(lower_st.st_mode) and not _is_opaque(upper):
                 _apply_tree(upper, lower, None, max_compare_bytes, on_step=on_step)
-                try:
+                with contextlib.suppress(OSError):
                     os.chmod(lower, stat.S_IMODE(st.st_mode))
                     os.utime(lower, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
-                except OSError:
-                    pass
             else:
                 _remove_tree(lower)
                 _move_entry(upper, lower)
             continue
         if lower_st is not None and stat.S_ISDIR(lower_st.st_mode):
             _remove_tree(lower)
-        if lower_st is not None and not stat.S_ISDIR(lower_st.st_mode) and _same_entry(upper, st, lower, lower_st, max_compare_bytes):
+        if (
+            lower_st is not None
+            and not stat.S_ISDIR(lower_st.st_mode)
+            and _same_entry(upper, st, lower, lower_st, max_compare_bytes)
+        ):
             if st.st_mtime_ns != lower_st.st_mtime_ns and not stat.S_ISLNK(st.st_mode):
-                try:
+                with contextlib.suppress(OSError):
                     os.utime(lower, ns=(st.st_atime_ns, st.st_mtime_ns))
-                except OSError:
-                    pass
             continue
         _move_entry(upper, lower)
 

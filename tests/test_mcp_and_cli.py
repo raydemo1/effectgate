@@ -60,8 +60,8 @@ def test_claude_code_pre_tool_use_hook_rewrite(tmp_path: Path) -> None:
         mode="rewrite",
     )
     updated_cmd = out["hookSpecificOutput"]["updatedInput"]["command"]
-    assert updated_cmd.startswith("effectgate run --workspace ")
-    assert updated_cmd.endswith("-- rm -rf src/")
+    assert updated_cmd.startswith("effectgate --workspace ")
+    assert " run -- rm -rf src/" in updated_cmd
     assert "PreToolUse" in claude_settings_snippet()["hooks"]
 
 

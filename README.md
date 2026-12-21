@@ -1,19 +1,19 @@
 # EffectGate
 
 **Effect-based transactional execution gate for AI coding agents.**  
-*Copy-on-Write Isolation · Tiered Git-Recoverability Policy · ACID CAS Undo WAL · Zero-Dependency MCP / Hook / Web Control Plane*
+*Copy-on-Write Isolation · Tiered Git-Recoverability Policy · Crash-Recoverable CAS Undo WAL · Zero-Dependency MCP / Hook / Web Control Plane*
 
 ---
 
 ## Why EffectGate?
 
-AI coding agents execute arbitrary shell commands inside a developer's active workspace, yet current safety controls operate on **command text** before execution:
+AI coding agents execute arbitrary shell commands inside a developer's active workspace, yet most safety controls operate on **command text** before execution:
 
-- **Static text rules cannot parse Bash completely.** Variables (`c=rm; $c -rf *`), pipes (`ls | xargs rm -rf`), interpreters (`python -c "shutil.rmtree(...)"`), and build scripts routinely bypass regex/AST permission classifiers while triggering high false-positive rates on benign commands.
-- **Built-in agent checkpoints miss shell mutations.** Claude Code's official documentation explicitly notes that checkpoints (`/rewind`) only track native file tools (`Write`/`Edit`), **not Bash commands** (`rm`, `mv`, `git checkout -- .`, `git reset --hard`).
-- **Workspace sandboxes only guard the outer perimeter.** Even with `workspace-write` sandboxing (Claude Code / Codex CLI), a runaway command inside the repository immediately and permanently destroys uncommitted work, `.env` secrets, or local databases.
+- **Static text rules cannot parse Bash completely.** Variables (`c=rm; $c -rf *`), pipes (`ls | xargs rm -rf`), interpreters (`python -c "shutil.rmtree(...)"`), and build scripts routinely bypass regex/AST permission classifiers while triggering false positives on benign commands.
+- **Built-in agent checkpoints miss shell mutations.** Claude Code's checkpoints (`/rewind`) track native file tools (`Write`/`Edit`), **not Bash commands** (`rm`, `mv`, `git checkout -- .`, `git reset --hard`).
+- **Workspace sandboxes only guard the outer perimeter.** Even with `workspace-write` sandboxing, a runaway command inside the repository immediately destroys uncommitted work, staged-only index edits, `.env` secrets, or local databases.
 
-**EffectGate inverts the order:** execute the command inside an isolated Copy-on-Write transaction first, inspect the **actual recorded filesystem mutations**, judge them by **"can the user recover what was destroyed?"**, and commit through an **ACID Content-Addressed Undo WAL** so even committed commands remain instantly reversible.
+**EffectGate inverts the order:** execute the command inside an isolated Copy-on-Write view first, inspect the **actual recorded filesystem mutations**, judge them by **"can the user recover what was destroyed?"**, and apply approved changes through a **Write-Ahead Logged CAS Undo Store** with conflict-checked rollback.
 
 ---
 
@@ -30,15 +30,18 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
   │                          (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.netrc, ...)    │
   │  2. Pluggable Backends   Linux: bwrap + unprivileged overlayfs (CoW)           │
   │                          macOS: APFS clonefile (`cp -cR` CoW)                  │
-  │                          Fallback/Windows: Shadow workspace + CAS rollback     │
-  │  3. O(touched) Git Layer Lazy `git cat-file --batch`, external IDE dirty sync, │
+  │                          Fallback/Windows: Shadow workspace + pre-exec index   │
+  │  3. Lazy Git Layer       HEAD-OID-keyed `git cat-file --batch`, dynamic dirty  │
+  │                          + ignored-asset sync, staged-only index tracking,     │
   │                          incremental `--not <old_tips>` stash/commit checks    │
   │  4. EffectPolicy v2      Tier 0 (zero tolerance): uncommitted, untracked,      │
-  │                            protected ignored assets (.env, *.db), git history  │
+  │                            staged-only index blobs, protected ignored assets   │
+  │                            (.env, *.db), git history, over-budget fail-closed  │
   │                          Tier 1 (capped share): min(25% * N, 20 files)         │
   │                          Dual-baseline structural retention + anti-bloat check │
-  │  5. ACID CAS Undo WAL    PREPARING -> APPLYING -> COMMITTED / ROLLED_BACK      │
-  │                          Automatic crash recovery + O(touched) time-travel     │
+  │  5. CAS Undo WAL         APPLYING -> COMMITTED / ROLLING_BACK -> ROLLED_BACK   │
+  │                          Per-tx OS file locks, post-commit conflict checking,  │
+  │                          re-entrant crash recovery, redacted audit ledger      │
   └────────────────────────────────────────────────────────────────────────────────┘
                                          │
                  ┌───────────────────────┴───────────────────────┐
@@ -49,36 +52,34 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 
 ---
 
-## Key Architectural Upgrades (v2 First-Principles Redesign)
+## Key Engineering Guarantees (and Their Exact Boundaries)
 
-1. **True ACID Commit + Time-Travel CAS Undo WAL (`src/effectgate/cas.py`)**
-   - Captures SHA-256 content-addressed pre-images of **only the paths touched** (`O(touched_files)`) and writes an atomic `fsync`ed WAL before mutating the workspace.
-   - Mid-commit failures or simulated `SIGKILL` crashes recover automatically (`recover_incomplete()`) with zero torn files.
-   - Every committed transaction supports instant `effectgate rollback <tx_id>`.
-   - Lazily pins session-origin blobs (`origins.json`) on first touch to enable cumulative multi-step erosion detection.
+1. **Crash-Recoverable WAL & Conflict-Checked Rollback (`src/effectgate/cas.py`)**
+   - Captures SHA-256 content-addressed pre-images (single-pass streaming write, no hash-then-reopen race) for every path in the write plan — including full subtrees of deleted or overlayfs opaque-replaced directories, and directory permission changes (`chmod`).
+   - Holds per-transaction advisory OS locks (`flock` / `msvcrt.locking`) + an in-process active registry so a concurrent reader/process never misidentifies a live `APPLYING` or `ROLLING_BACK` transaction as crashed.
+   - Records `post_images` on commit. `rollback(tx_id)` checks all touched paths first and **refuses with `state="CONFLICT"`** if a user edited any file after commit (pass `--force` to back up conflicting current files to CAS before restoring).
+   - Persists `ROLLING_BACK` before mutating disk so an interrupted rollback completes cleanly on next recovery.
+   - Multi-phase `PARTIAL` approvals merge new pre-images without overwriting Phase 1's earlier pre-images.
 
-2. **`O(touched)` Lazy Git & Bounded Subtree Scans (`src/effectgate/git_probe.py`, `backends/linux_overlay.py`)**
-   - Eliminates cold-start `git show` subprocess storms via a single persistent `git cat-file --batch` reader spawned lazily on touch.
-   - Replaces `git rev-list --objects --all` (which scales with entire repo history) with pure-Python Git blob OID hashing + incremental `git rev-list --objects --all --not <old_tips>`.
-   - Synchronizes external IDE edits mid-session (`sync_external_changes()`) without misclassifying agent-created temporary files.
-   - Defaults `$HOME` to read-only (with a session-private `~/.cache` layer) and caps subtree scans (`early_stop_count=256`).
+2. **HEAD-Aware Git Tracking & Incremental Checks (`src/effectgate/git_probe.py`)**
+   - `HEAD` blob cache is keyed by immutable `(head_oid, rel_path)` via a persistent `git cat-file --batch` reader and refreshed whenever `HEAD` advances.
+   - Tracks staged-only index content (`git diff-index --cached HEAD`) so `git reset HEAD -- <file>` cannot silently drop staged changes absent from both `HEAD` and the working tree.
+   - Dynamically discovers newly created protected ignored files (`.env`, `*.db`, `*.sqlite`) created mid-session.
+   - Uses pure-Python Git blob OID calculation + `git rev-list --objects --all --not <old_tips>` to verify newly stashed/committed files in `O(new_commits)` rather than scanning full repository history.
 
-3. **Second-Generation Policy Engine (`src/effectgate/policy.py`)**
-   - **Ordered Structural Retention + Anti-Bloat**: Replaces bag-of-lines counters with `SequenceMatcher` ordered matching plus repetition/bloat detection, defeating `cat f f f > f` and line-shuffle bypasses while allowing legitimate feature growth.
-   - **Dual-Baseline Anti-Erosion**: Checks retention against both the immediate pre-command file and the pinned session-origin CAS snapshot, stopping multi-step "slow nibble" destruction.
-   - **Scale-Adaptive Thresholds**: Caps broad committed-file loss at `min(ceil(25% * N), 20)` so 150+ file repos still block module-wide wipes (e.g. `rm -rf services/payments/`).
-   - **Protected Ignored Assets & Relocation Anti-Laundering**: Protects `.env` and `*.db`/`*.sqlite` even when `.gitignore`d; rejects moves into hidden directories (`.bak/`) or commands editing `.gitignore`.
+3. **Fail-Closed Policy & Audit Redaction (`src/effectgate/policy.py`)**
+   - **O(1) Empty-Truncation & Budget Fail-Closed**: Truncating any non-empty file (even a 64 MiB+ database) to 0 bytes is flagged immediately via `lstat`; if a protected/unrecoverable file exceeds `max_inspection_bytes`, policy **fails closed (`HOLD`)** instead of silently committing.
+   - **Ordered Structural Retention + Anti-Bloat**: Uses `SequenceMatcher` ordered matching + repetition bloat detection (`cat f f f > f`) evaluated against both the immediate pre-command file and the pinned session-origin CAS snapshot.
+   - **Sensitive Audit Redaction**: `.env`, key files, and credential patterns never emit raw unified diffs into review lines or `audit.jsonl`; inline `KEY=value` secrets in command strings are scrubbed before audit persistence.
 
-4. **Drop-in Ecosystem Integration (Zero External Dependencies)**
-   - **MCP Server (`effectgate mcp`)**: Zero-dependency JSON-RPC 2.0 stdio server exposing `safe_exec`, `tx_list`, `tx_inspect`, `tx_approve`, and `tx_rollback`.
-   - **Claude Code Hook (`effectgate hook`)**: `PreToolUse` adapter supporting command rewrite or direct interception.
-   - **Web Approval & Audit Console (`effectgate ui`)**: Zero-build local HTTP control plane for inspecting held diffs and triggering one-click approve/discard/rollback.
+4. **Honest End-to-End Stage Timing (`StageTimings`)**
+   - Every `RunResult` reports a complete wall-clock breakdown: `baseline_sync_ms`, `prepare_ms`, `exec_ms`, `post_ms`, `audit_ms`, `total_ms`, and `overhead_ms = total_ms - exec_ms` (never hiding pre-exec setup or baseline sync time).
 
 ---
 
 ## Quick Start & 60-Second Deterministic Demo
 
-Requires Python 3.11+ and Git (no third-party runtime dependencies). On Linux, install `bubblewrap` (`bwrap >= 0.10`) for full kernel overlayfs isolation.
+Requires Python 3.11+ and Git (zero third-party runtime dependencies). On Linux, install `bubblewrap` (`bwrap >= 0.10`) for full kernel overlayfs isolation.
 
 ```bash
 pip install -e ".[dev]"
@@ -89,40 +90,41 @@ effectgate demo
 # 2. Check available isolation backends on this host:
 effectgate doctor
 
-# 3. Execute a command inside EffectGate:
-effectgate run -- git status
+# 3. Execute a command inside EffectGate (global options before or after subcommand):
+effectgate --workspace /path/to/repo run -- git status
 
-# 4. Launch the local Web Approval & Rollback Console:
-effectgate ui --port 8765
+# 4. Inspect audit log (read-only, never triggers recovery):
+effectgate --workspace /path/to/repo log --limit 20
 
-# 5. Print ready-to-paste Claude Code PreToolUse hook config:
+# 5. Launch the local Web Approval & Rollback Console:
+effectgate --workspace /path/to/repo ui --port 8765
+
+# 6. Print ready-to-paste Claude Code PreToolUse hook config:
 effectgate hook --print-config
 
-# 6. Start stdio MCP server for Claude Code / Cursor / LangGraph:
-effectgate mcp --workspace /path/to/repo
+# 7. Start stdio MCP server for Claude Code / Cursor / LangGraph:
+effectgate --workspace /path/to/repo mcp
 ```
 
 ---
 
-## Verification & Measured Results
+## Verification & Benchmarks
 
 All suites execute real commands and assert against on-disk SHA-256 fingerprints:
 
-| Verification Suite | Command | Result |
+| Verification Suite | Command | Scope |
 | :--- | :--- | :--- |
-| **Core Unit & Integration Suite** | `pytest -v` | **18/18 passed** on Windows (`1` Linux-only test runs in Ubuntu CI) |
-| **Crash-Consistency Chaos Harness** | `python -m benchmarks.chaos_crash` | **5/5 passed** (mid-commit faults at steps 1–4 + `SIGKILL` startup recovery, 100% byte-for-byte SHA-256 match) |
-| **Adversarial & Incident Regression** | `python -m benchmarks.incidents` | **8/8 passed** (Codex #6022, `.env`/`.db` deletion, `cat f f f` bloat, multi-step slow nibble, 25/150 submodule wipe, `.bak/` laundering, mid-session IDE edit sync, legit `git stash` allowed) |
-| **Deterministic 60s CLI Demo** | `effectgate demo` | **5/5 invariants verified** (normal write, `git checkout` hold, `.env` hold, bloat hold, CAS WAL rollback) |
+| **Core + Consistency Regressions** | `pytest -v` | 34 tests covering CAS WAL, live-apply locking, conflict-checked & crash-recoverable rollback, partial-approval WAL merge, concurrent IDE edit protection, HEAD cache invalidation, staged-only index edits, >64 MiB protected DB truncation, `.env` audit redaction, Hook CLI parsing, MCP, Web UI, and Linux overlayfs (`opaque` dir failure recovery, directory `chmod` undo, transactional `grants`, `/tmp` read-only workspace, `~/.ssh` masking) |
+| **Crash-Consistency Chaos Harness** | `python -m benchmarks.chaos_crash` | 5/5 passed: Python exception injection at commit steps 1–4 + simulated `APPLYING` torn-file startup recovery (note: verifies Python exceptions and process-crash recovery, not physical power loss) |
+| **Adversarial & Incident Regression** | `python -m benchmarks.incidents` | 8/8 passed: Codex #6022, `.env`/`.db` deletion, `cat f f f` bloat, multi-step slow nibble, 25/150 submodule wipe, `.bak/` laundering, mid-session IDE edit sync, legit `git stash` allowed |
+| **Static Lint** | `ruff check src tests benchmarks` | 0 warnings / 0 errors |
 
-### Micro-Benchmark Highlights (`python -m benchmarks.bench_scale --quick`, 120 files / 40 dirty / 25 commits, Windows NTFS)
+### Targeted Micro-Benchmarks vs. Full Path Complexity
 
-| Operation | Naive v1 Pattern | EffectGate v2 (`O(touched)`) | Measured Speedup |
-| :--- | ---: | ---: | ---: |
-| Cold-start baseline (40 dirty files) | `2,625.8 ms` (`git show` loop) | **`302.4 ms`** (lazy capture) | **8.7×** *(scales linearly with dirty count)* |
-| Reading 20 `HEAD` blobs | `1,200.3 ms` (`git show` loop) | **`110.5 ms`** (`git cat-file --batch`) | **10.9×** |
-| CAS WAL capture + commit (10 files) | — (non-atomic, no undo) | **`83.1 ms`** | Atomic + reversible |
-| Instant CAS WAL rollback (10 files) | — (impossible) | **`61.3 ms`** | Full restoration |
+Be explicit about what is `O(touched)` and what is **not**:
+
+- **Optimized to `O(touched)` / `O(new_commits)`**: lazy `HEAD` blob reads via persistent `git cat-file --batch` (**~10.9×** faster than per-file `git show` loops on 20 blobs), lazy cold-start without eager `git show` (**~8.7×** faster on 40 dirty files), incremental `saved_in_git` via `--not <old_tips>`, CAS pre-image backups, and bounded overlayfs subtree counting (`early_stop_count=256`).
+- **Still scales with workspace / history size**: initial `git ls-files` + `git status --porcelain` per sync (`O(repo)`), full workspace copy in `shadow_snapshot` on platforms without kernel CoW, and reading `wal/*.json` during startup recovery.
 
 ---
 
@@ -133,42 +135,19 @@ All suites execute real commands and assert against on-disk SHA-256 fingerprints
 | **Claude Code / Codex** | Pre-exec per command | Command text / prefix rules | Checkpoints **do not track Bash** | App rules + bwrap/sandbox |
 | **YoloFS** (SOSP 2026) | Whole session | Path rules + progressive perms | Session snapshots / journal | Linux kernel module (~2.7k LOC C) |
 | **Turso AgentFS** | Whole session | Human reviews full session diff | SQLite WAL CoW layer | Namespace / sandbox-exec + SQLite |
-| **EffectGate** | **Per-command transaction** | **Kernel-recorded effects + Git recoverability + structural retention** | **Per-command ACID CAS WAL rollback** | **Unprivileged bwrap overlayfs / APFS clonefile / Shadow fallback** |
-
-**Honest trade-off:** For unattended batch runs where you want zero workspace contact until the end of a session, Git worktrees, YoloFS, or AgentFS provide stronger session-wide containment. EffectGate targets **interactive in-place editing** where you want normal commands to land automatically and safely, destructive mutations to pause with a concise diff, and every committed step to stay individually reversible.
+| **EffectGate** | **Per-command transaction** | **Recorded effects + Git recoverability + structural retention** | **Conflict-checked per-command CAS WAL rollback** | **Unprivileged bwrap overlayfs / APFS clonefile / Shadow fallback** |
 
 ---
 
 ## Honest Limitations
 
-- **Threat model is accidental agent mistakes, not a hostile adversary.** While default `--unshare-net` and secret masking block common exfiltration paths, a malicious process with granted network access could still exfiltrate readable source files inside the workspace.
-- **Host containment strength varies by OS backend.** Full pre-exec mount + network + secret-mask isolation requires Linux (`linux_overlay` with `bwrap >= 0.10` and unprivileged userns; Ubuntu 24.04+ may require allowing `bwrap` in AppArmor). macOS uses APFS `clonefile` CoW for the workspace without network namespaces. Windows uses `shadow_snapshot` (workspace-scoped shadow copy + ACID CAS rollback, explicitly flagged `pre_exec_isolated=false` — it does not confine absolute paths outside the workspace).
-- **Unprivileged overlayfs directory rename quirk.** On Linux `userxattr` overlayfs, `rename(2)` of a lower directory returns `EXDEV`; `mv` falls back to copy+delete (handled transparently via relocation matching), while `git mv` on directories requires per-file moves.
-- **Sub-threshold gradual edits on unrelated files.** Making tiny 1-line corruptions across many committed files remains indistinguishable from legitimate bulk refactoring purely from file content; CAS WAL rollback serves as the safety net.
+- **Compensating WAL, not filesystem-snapshot ACID.** Multi-file commits apply path-by-path under a per-transaction lock; external processes observing the workspace mid-commit may see intermediate files, and durability is verified against Python exceptions and process crashes (not physical power-loss fsync ordering of parent directories).
+- **Non-zero exit codes still commit by default.** If a command writes a file and exits non-zero (e.g. partial build artifact or failed test writing a fixture), safe in-scope writes commit unless policy flags destructive loss.
+- **Host containment strength varies by OS backend.** Full pre-exec mount + network + secret-mask isolation requires Linux (`linux_overlay` with `bwrap >= 0.10` and unprivileged userns; Ubuntu 24.04+ may require allowing `bwrap` in AppArmor). macOS uses APFS `clonefile` CoW for the workspace without network namespaces (not yet verified on physical macOS hardware). Windows uses `shadow_snapshot` (`pre_exec_isolated=false`) which isolates workspace writes against a pre-command index and detects concurrent IDE edits on touched paths, but does not confine absolute host paths outside the workspace.
+- **Held transaction lifecycle.** Held transactions currently live in the owning `EffectGate` process (CLI `run` exits after reporting a held diff; interactive approval works via `effectgate ui`, `effectgate mcp`, or the Python SDK). MCP's `tx_approve` delegates authorization to the MCP client host.
+- **Threat model is accidental agent mistakes, not a hostile adversary.** Default `--unshare-net` and `~/.ssh`/`~/.aws` masking reduce accidental secret leakage, but a malicious process with granted network access could still exfiltrate readable source files inside the workspace.
 
 ---
-
-## Repository Layout
-
-```text
-src/effectgate/
-├── models.py              Immutable domain types, PolicyConfig, Verdicts, PreImages
-├── cas.py                 SHA-256 CAS store, atomic WAL, crash recovery, time-travel rollback
-├── git_probe.py           Lazy `git cat-file --batch`, external dirty sync, incremental git checks
-├── policy.py              Second-gen structural retention, anti-bloat, dual-baseline & tiered rules
-├── gate.py                EffectGate orchestrator, conflict detection, ACID commit, audit ledger
-├── backends/
-│   ├── base.py            TransactionBackend & TransactionSession interfaces
-│   ├── linux_overlay.py   Linux bwrap + overlayfs + secret masking + early-stop walk
-│   ├── macos_apfs.py      macOS APFS O(1) clonefile CoW backend
-│   └── snapshot.py        Cross-platform shadow-copy fallback backend
-├── mcp_server.py          Zero-dependency stdio MCP JSON-RPC 2.0 server
-├── hooks.py               Claude Code / Codex PreToolUse hook adapter
-├── web_ui.py              Zero-dependency local Web Approval & Audit Replay Console
-└── cli.py                 CLI + built-in deterministic 60-second demo
-benchmarks/                Chaos crash-consistency harness, incident suite, multi-scale benchmarks
-tests/                     Unit, integration, MCP, hook, Web UI, and Linux overlay test suites
-```
 
 ## License
 

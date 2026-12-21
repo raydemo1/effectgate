@@ -54,8 +54,9 @@ def test_lazy_baseline_batch_reader_and_external_ide_sync(tmp_path: Path) -> Non
 
         # Simulate external IDE edit mid-session on b.py.
         (ws / "b.py").write_text("y = 99\n", encoding="utf-8")
-        added = base.sync_external_changes()
+        added, newly_committed = base.sync_external_changes()
         assert added == 1
+        assert newly_committed == []
         assert "b.py" in base.unsaved_status
         assert base.head_content("b.py") == b"y = 2\n"
     finally:

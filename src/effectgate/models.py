@@ -14,7 +14,9 @@ TxState = Literal[
     "COMMITTED",
     "HELD",
     "DISCARDED",
+    "ROLLING_BACK",
     "ROLLED_BACK",
+    "CONFLICT",
     "FAILED",
 ]
 
@@ -41,9 +43,34 @@ DEFAULT_PROTECTED_IGNORE_PATTERNS: tuple[str, ...] = (
     ".env",
     ".env.*",
     "*.sqlite",
+    ".sqlite",
     "*.sqlite3",
     "*.db",
 )
+
+DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*credentials*",
+    "*secret*",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "id_rsa*",
+    "id_ed25519*",
+)
+
+DEFAULT_BINARY_PROTECTED_EXTS: frozenset[str] = frozenset({
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".duckdb",
+    ".parquet",
+})
 
 DEFAULT_SECRET_PATHS: tuple[str, ...] = (
     ".ssh",
@@ -68,6 +95,7 @@ class Effect:
     is_dir: bool = False
     files: int = 1
     lost_bytes: int = 0
+    metadata_only: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -76,19 +104,13 @@ class Effect:
             "is_dir": self.is_dir,
             "files": self.files,
             "lost_bytes": self.lost_bytes,
+            "metadata_only": self.metadata_only,
         }
 
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    """Tunable parameters for the second-generation effect policy.
-
-    Defaults embody a tiered recoverability principle:
-    - Unrecoverable user work (uncommitted changes, untracked files, git history,
-      and protected ignored assets like `.env` or local `.db`) has zero tolerance.
-    - Committed files restorable via git use a capped share threshold so large
-      repositories still catch module-wide wipes (e.g. `rm -rf services/pay/`).
-    """
+    """Tunable parameters for the second-generation effect policy."""
 
     broad_file_share: float = 0.25
     min_broad_files: int = 3
@@ -98,6 +120,7 @@ class PolicyConfig:
     max_bloat_ratio: float = 2.5
     min_bloat_bytes: int = 64
     protected_ignore_patterns: tuple[str, ...] = DEFAULT_PROTECTED_IGNORE_PATTERNS
+    sensitive_patterns: tuple[str, ...] = DEFAULT_SENSITIVE_PATTERNS
     regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS
     mask_secrets: bool = True
     secret_paths: tuple[str, ...] = DEFAULT_SECRET_PATHS
@@ -186,7 +209,7 @@ class EffectVerdict:
 
 @dataclass(frozen=True)
 class PreImage:
-    """Exact state of a workspace path before a transaction commits."""
+    """Exact state of a workspace path before or after a transaction."""
 
     rel_path: str
     kind: Literal["missing", "file", "symlink", "dir"]
@@ -220,6 +243,33 @@ class PreImage:
         )
 
 
+@dataclass(frozen=True)
+class StageTimings:
+    """Honest end-to-end breakdown of a single `EffectGate.run()` call (milliseconds)."""
+
+    baseline_sync_ms: float = 0.0
+    prepare_ms: float = 0.0
+    exec_ms: float = 0.0
+    post_ms: float = 0.0
+    audit_ms: float = 0.0
+    total_ms: float = 0.0
+
+    @property
+    def overhead_ms(self) -> float:
+        return max(0.0, self.total_ms - self.exec_ms)
+
+    def to_dict(self) -> dict:
+        return {
+            "baseline_sync_ms": round(self.baseline_sync_ms, 2),
+            "prepare_ms": round(self.prepare_ms, 2),
+            "exec_ms": round(self.exec_ms, 2),
+            "post_ms": round(self.post_ms, 2),
+            "audit_ms": round(self.audit_ms, 2),
+            "total_ms": round(self.total_ms, 2),
+            "overhead_ms": round(self.overhead_ms, 2),
+        }
+
+
 @dataclass
 class RunResult:
     """Outcome returned to an agent, CLI, hook, or MCP caller."""
@@ -238,6 +288,7 @@ class RunResult:
     notice: str = ""
     review_lines: tuple[str, ...] = ()
     rollback_available: bool = False
+    timings: StageTimings = field(default_factory=StageTimings)
     extra: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -252,6 +303,7 @@ class RunResult:
             "timed_out": self.timed_out,
             "duration_ms": round(self.duration_ms, 2),
             "overhead_ms": round(self.overhead_ms, 2),
+            "timings": self.timings.to_dict(),
             "verdict": self.verdict.to_dict(),
             "notice": self.notice,
             "review_lines": list(self.review_lines),

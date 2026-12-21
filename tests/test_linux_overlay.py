@@ -48,13 +48,18 @@ def test_bounded_tree_size_early_stops_at_cap(tmp_path: Path) -> None:
 
 
 @pytest.mark.linux_overlay
-def test_real_linux_overlay_execution_and_secret_masking(tmp_path: Path) -> None:
+def test_real_linux_overlay_execution_and_secret_masking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux only")
     backend = LinuxOverlayBackend()
     ok, reason = backend.is_available(tmp_path / "scratch")
     if not ok:
         pytest.skip(f"Linux overlay unavailable: {reason}")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    (fake_home / ".ssh" / "id_rsa").write_text("SECRET_PRIVATE_KEY", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -65,3 +70,7 @@ def test_real_linux_overlay_execution_and_secret_masking(tmp_path: Path) -> None
         assert (ws / "new.txt").read_text(encoding="utf-8").strip() == "created"
         gate.rollback(res.tx_id)
         assert not (ws / "new.txt").exists()
+
+        # Verify ~/.ssh is masked inside the sandbox.
+        sec = gate.run(f"cat {fake_home / '.ssh' / 'id_rsa'}")
+        assert "SECRET_PRIVATE_KEY" not in sec.stdout

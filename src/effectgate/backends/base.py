@@ -54,17 +54,22 @@ class TransactionSession(ABC):
 
     @abstractmethod
     def staged_path(self, real_path: Path) -> Path | None:
-        """Return staged copy path for `real_path` if modified/created, else None."""
         ...
 
     @abstractmethod
     def staged_files(self, real_path: Path) -> Iterator[tuple[Path, Path]]:
-        """Yield (real_path, staged_path) for regular files staged at/under `real_path`."""
         ...
 
     def pre_bytes(self, rel_path: str) -> bytes | None:
-        """Optional pre-command content lookup (used by post-exec snapshot backend)."""
         return None
+
+    def expand_backup_dirs(self, roots: Sequence[Path]) -> tuple[str, ...]:
+        """Return workspace-relative dirs whose entire subtree will be physically replaced/deleted."""
+        return ()
+
+    def check_external_conflicts(self, effects: Sequence[Effect]) -> list[Path]:
+        """Return paths modified externally in the live workspace since session start."""
+        return []
 
     @abstractmethod
     def apply(
@@ -74,12 +79,10 @@ class TransactionSession(ABC):
         keep: bool = False,
         on_step: Callable[[str], None] | None = None,
     ) -> None:
-        """Apply staged changes under `roots` to the real workspace."""
         ...
 
     @abstractmethod
     def discard(self) -> None:
-        """Release temporary layers / staging storage."""
         ...
 
 

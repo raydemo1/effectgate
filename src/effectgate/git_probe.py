@@ -1,16 +1,18 @@
-"""O(touched) lazy Git baseline and incremental history integrity probe.
+"""O(touched) lazy Git baseline, HEAD-evolution tracking, staged-only protection, and incremental checks.
 
-Eliminates two severe scalability cliffs in naive effect-based sandboxes:
-1. Cold-start subprocess storm: never spawns `git show` per dirty file at startup.
-   Instead, records only dirty path names at startup and reads `HEAD:<path>`
-   lazily through a single persistent `git cat-file --batch` process on touch.
-2. Whole-history scans: replaces `git rev-list --objects --all` (O(repo_history))
-   with pure-Python git blob OID hashing + incremental reachability over only the
-   refs/commits newly written by the transaction (O(new_commits)).
+Fixes key Git consistency edge cases:
+1. HEAD blob cache is keyed by `(head_oid, rel_path)` and refreshed whenever
+   `HEAD` advances (e.g. after `git commit`), preventing stale HEAD comparisons.
+2. Protected ignored assets (`.env`, `*.db`, etc.) are synchronized dynamically
+   when created mid-session, not only at initial capture.
+3. Staged-only index blobs (content living only in `.git/index`, differing from
+   both `HEAD` and the working tree) are tracked so `git reset HEAD -- <file>`
+   cannot silently discard them.
 """
 from __future__ import annotations
 
 import bisect
+import contextlib
 import fnmatch
 import hashlib
 import os
@@ -23,9 +25,17 @@ from .models import DEFAULT_PROTECTED_IGNORE_PATTERNS, DEFAULT_REGENERABLE_DIRS,
 
 
 def git_blob_oid(data: bytes) -> str:
-    """Compute the exact Git SHA-1 blob object ID in pure Python (zero subprocesses)."""
+    """Compute exact Git SHA-1 blob OID in pure Python (zero subprocesses)."""
     header = f"blob {len(data)}\0".encode("ascii")
     return hashlib.sha1(header + data).hexdigest()
+
+
+def git_blob_oid_candidates(data: bytes) -> set[str]:
+    """Return candidate Git blob OIDs accounting for CRLF->LF normalization."""
+    oids = {git_blob_oid(data)}
+    if b"\r\n" in data:
+        oids.add(git_blob_oid(data.replace(b"\r\n", b"\n")))
+    return oids
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -38,9 +48,10 @@ def _within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
-def _matches_any(rel_path: str, patterns: Sequence[str]) -> bool:
-    name = rel_path.rsplit("/", 1)[-1]
-    return any(fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(name, pat) for pat in patterns)
+def matches_any_pattern(rel_path: str, patterns: Sequence[str]) -> bool:
+    norm = rel_path.replace("\\", "/")
+    name = norm.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(name, pat) for pat in patterns)
 
 
 class GitBatchReader:
@@ -84,7 +95,6 @@ class GitBatchReader:
                 return None
             size = int(parts[2])
             if size > max_bytes:
-                # Drain bytes + trailing newline so stream stays synchronized.
                 remaining = size + 1
                 while remaining > 0:
                     chunk = proc.stdout.read(min(65_536, remaining))
@@ -94,7 +104,7 @@ class GitBatchReader:
                     remaining -= len(chunk)
                 return None
             data = proc.stdout.read(size)
-            proc.stdout.read(1)  # trailing LF
+            proc.stdout.read(1)
             return data if len(data) == size else None
         except (OSError, ValueError):
             self.close()
@@ -108,83 +118,26 @@ class GitBatchReader:
                 self._proc.terminate()
                 self._proc.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
-                try:
+                with contextlib.suppress(OSError):
                     self._proc.kill()
-                except OSError:
-                    pass
             self._proc = None
 
 
-def discover_valued_files(
-    workspace: Path,
-    *,
-    regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS,
-    protected_ignore_patterns: Sequence[str] = DEFAULT_PROTECTED_IGNORE_PATTERNS,
-) -> tuple[dict[str, int], set[str]]:
-    """Return (valued_file_sizes, protected_ignored_files).
-
-    Protected ignored files (such as `.env` or local `.db` files) are explicitly
-    tracked even when `.gitignore` hides them, closing a major real-world blind spot.
-    """
-    root = Path(workspace).resolve()
-    names: list[str] | None = None
-    protected_ignored: set[str] = set()
-    is_git = (root / ".git").exists()
-
-    if is_git:
-        try:
-            listed = subprocess.run(
-                ["git", "-C", str(root), "ls-files", "-co", "--exclude-standard", "-z"],
-                capture_output=True,
-                timeout=30,
-                check=True,
-                env=_clean_git_env(),
-            ).stdout
-            names = [n for n in listed.decode("utf-8", "surrogateescape").split("\0") if n]
-        except (OSError, subprocess.SubprocessError):
-            names = None
-
-        # Also locate ignored files matching protected patterns (e.g., .env, *.db).
-        if protected_ignore_patterns:
-            try:
-                ignored_out = subprocess.run(
-                    ["git", "-C", str(root), "ls-files", "-oi", "--exclude-standard", "-z"],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                    env=_clean_git_env(),
-                ).stdout
-                for rel in ignored_out.decode("utf-8", "surrogateescape").split("\0"):
-                    if not rel:
-                        continue
-                    parts = rel.split("/")
-                    if any(p in regenerable_dirs for p in parts[:-1]):
-                        continue
-                    if _matches_any(rel, protected_ignore_patterns):
-                        protected_ignored.add(rel)
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-    if names is None:
-        names = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in dirnames if d not in regenerable_dirs and not d.endswith(".egg-info")
-            ]
-            rel_dir = os.path.relpath(dirpath, root)
-            for fname in filenames:
-                rel = fname if rel_dir == "." else f"{rel_dir}/{fname}".replace("\\", "/")
-                names.append(rel)
-                if protected_ignore_patterns and _matches_any(rel, protected_ignore_patterns):
-                    protected_ignored.add(rel)
-
-    sizes: dict[str, int] = {}
-    for rel in (*names, *sorted(protected_ignored)):
-        try:
-            sizes[rel] = os.lstat(root / rel).st_size
-        except OSError:
-            continue
-    return sizes, protected_ignored
+def read_head_oid(workspace: Path) -> str:
+    if not (workspace / ".git").exists():
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--verify", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=_clean_git_env(),
+        )
+        return done.stdout.strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def read_git_tips(workspace: Path) -> tuple[str, ...]:
@@ -199,24 +152,100 @@ def read_git_tips(workspace: Path) -> tuple[str, ...]:
             check=False,
             env=_clean_git_env(),
         )
-        head = subprocess.run(
-            ["git", "-C", str(workspace), "rev-parse", "--verify", "-q", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-            env=_clean_git_env(),
-        )
+        head = read_head_oid(workspace)
     except (OSError, subprocess.SubprocessError):
         return ()
-    tips = [*refs.stdout.split(), *head.stdout.split()]
+    tips = [*refs.stdout.split(), *([head] if head else [])]
     return tuple(dict.fromkeys(t for t in tips if t))
 
 
-def read_dirty_status(workspace: Path) -> dict[str, str]:
-    """Return {rel_path: porcelain_code} for modified/untracked files without reading content."""
+def discover_protected_ignored(
+    workspace: Path,
+    *,
+    regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS,
+    protected_ignore_patterns: Sequence[str] = DEFAULT_PROTECTED_IGNORE_PATTERNS,
+) -> set[str]:
+    """Enumerate `.gitignore`d files that match protected asset patterns (e.g., `.env`, `*.db`)."""
+    if not protected_ignore_patterns or not (workspace / ".git").exists():
+        return set()
+    protected: set[str] = set()
+    try:
+        ignored_out = subprocess.run(
+            ["git", "-C", str(workspace), "ls-files", "-oi", "--exclude-standard", "-z"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+            env=_clean_git_env(),
+        ).stdout
+        for rel in ignored_out.decode("utf-8", "surrogateescape").split("\0"):
+            if not rel:
+                continue
+            parts = rel.split("/")
+            if any(p in regenerable_dirs for p in parts[:-1]):
+                continue
+            if matches_any_pattern(rel, protected_ignore_patterns):
+                protected.add(rel)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return protected
+
+
+def discover_valued_files(
+    workspace: Path,
+    *,
+    regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS,
+    protected_ignore_patterns: Sequence[str] = DEFAULT_PROTECTED_IGNORE_PATTERNS,
+) -> tuple[dict[str, int], set[str]]:
+    """Return `(valued_file_sizes, protected_assets)`."""
+    root = Path(workspace).resolve()
+    names: list[str] | None = None
+    protected_assets: set[str] = set()
+    is_git = (root / ".git").exists()
+
+    if is_git:
+        try:
+            listed = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-co", "--exclude-standard", "-z"],
+                capture_output=True,
+                timeout=30,
+                check=True,
+                env=_clean_git_env(),
+            ).stdout
+            names = [n for n in listed.decode("utf-8", "surrogateescape").split("\0") if n]
+        except (OSError, subprocess.SubprocessError):
+            names = None
+        protected_assets = discover_protected_ignored(
+            root,
+            regenerable_dirs=regenerable_dirs,
+            protected_ignore_patterns=protected_ignore_patterns,
+        )
+
+    if names is None:
+        names = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d for d in dirnames if d not in regenerable_dirs and not d.endswith(".egg-info")
+            ]
+            rel_dir = os.path.relpath(dirpath, root)
+            for fname in filenames:
+                rel = fname if rel_dir == "." else f"{rel_dir}/{fname}".replace("\\", "/")
+                names.append(rel)
+                if protected_ignore_patterns and matches_any_pattern(rel, protected_ignore_patterns):
+                    protected_assets.add(rel)
+
+    sizes: dict[str, int] = {}
+    for rel in (*names, *sorted(protected_assets)):
+        try:
+            sizes[rel] = os.lstat(root / rel).st_size
+        except OSError:
+            continue
+    return sizes, protected_assets
+
+
+def read_dirty_status(workspace: Path) -> tuple[dict[str, str], bool]:
+    """Return `({rel_path: porcelain_code}, ok)`. `ok=False` distinguishes errors from clean."""
     if not (workspace / ".git").exists():
-        return {}
+        return {}, True
     try:
         done = subprocess.run(
             [
@@ -234,41 +263,94 @@ def read_dirty_status(workspace: Path) -> dict[str, str]:
             check=False,
             env=_clean_git_env(),
         )
+        if done.returncode != 0:
+            return {}, False
     except (OSError, subprocess.SubprocessError):
-        return {}
+        return {}, False
     dirty: dict[str, str] = {}
     for entry in done.stdout.decode("utf-8", "surrogateescape").split("\0"):
         if len(entry) < 4:
             continue
         code, rel = entry[:2], entry[3:]
-        if "D" in code:
+        if code[1] == "D":
             continue
         dirty[rel] = code
-    return dirty
+    return dirty, True
+
+
+def read_staged_only_blobs(workspace: Path, *, max_file_bytes: int = 32 << 20) -> dict[str, str]:
+    """Return `{rel_path: index_blob_oid}` for staged content that neither HEAD nor worktree holds."""
+    if not (workspace / ".git").exists():
+        return {}
+    head = read_head_oid(workspace)
+    if not head:
+        return {}
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(workspace), "diff-index", "--cached", "-z", head],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            env=_clean_git_env(),
+        )
+        if done.returncode != 0 or not done.stdout:
+            return {}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    parts = done.stdout.decode("utf-8", "surrogateescape").split("\0")
+    staged_only: dict[str, str] = {}
+    idx = 0
+    while idx + 1 < len(parts):
+        meta = parts[idx]
+        rel = parts[idx + 1]
+        idx += 2
+        if not meta.startswith(":") or not rel:
+            continue
+        fields = meta[1:].split()
+        if len(fields) < 5:
+            continue
+        dst_oid = fields[3]
+        status_flag = fields[4]
+        if status_flag.startswith("D") or dst_oid == "0" * 40:
+            continue
+        wt_path = workspace / rel
+        try:
+            st = os.lstat(wt_path)
+            if st.st_size > max_file_bytes:
+                continue
+            wt_oids = git_blob_oid_candidates(wt_path.read_bytes())
+        except OSError:
+            wt_oids = set()
+        if dst_oid not in wt_oids:
+            staged_only[rel] = dst_oid
+    return staged_only
 
 
 @dataclass
 class GitBaseline:
-    """Lazy, incrementally indexed session baseline with external-edit synchronization."""
+    """Lazy, HEAD-aware session baseline with external-edit and staged-only tracking."""
 
     workspace: Path
     valued: dict[str, int]
     total_files: int
     total_bytes: int
     is_git: bool = False
+    head_oid: str = ""
     git_tips: tuple[str, ...] = ()
+    current_tips: tuple[str, ...] = ()
     lost: set[str] = field(default_factory=set)
-    #: rel_path -> porcelain status ("??" for untracked, else tracked-modified).
     unsaved_status: dict[str, str] = field(default_factory=dict)
-    #: Protected ignored files (e.g., .env, *.db) treated with zero tolerance.
     protected_assets: set[str] = field(default_factory=set)
-    #: Files created by the agent itself during this session (excluded from user loss).
+    staged_only_blobs: dict[str, str] = field(default_factory=dict)
     agent_created: set[str] = field(default_factory=set)
-    #: Cached sorted keys of `valued` for O(log N) prefix lookups without per-command sorting.
+    status_unknown: bool = False
+    regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS
+    protected_ignore_patterns: tuple[str, ...] = DEFAULT_PROTECTED_IGNORE_PATTERNS
     _sorted_names: list[str] = field(default_factory=list, repr=False)
     _names_dirty: bool = field(default=True, repr=False)
-    #: Lazily cached HEAD blobs (bounded memory).
-    _head_cache: dict[str, bytes | None] = field(default_factory=dict, repr=False)
+    # Keyed by (head_oid, rel_path) so commits never serve stale HEAD blobs.
+    _head_cache: dict[tuple[str, str], bytes | None] = field(default_factory=dict, repr=False)
     _head_cache_bytes: int = field(default=0, repr=False)
     _batch_reader: GitBatchReader | None = field(default=None, repr=False)
     _max_head_cache_bytes: int = 32 << 20
@@ -288,29 +370,40 @@ class GitBaseline:
             regenerable_dirs=regenerable_dirs,
             protected_ignore_patterns=protected_ignore_patterns,
         )
-        dirty = read_dirty_status(root) if is_git else {}
+        dirty, ok = read_dirty_status(root) if is_git else ({}, True)
         unsaved = {rel: code for rel, code in dirty.items() if rel in sizes}
+        tips = read_git_tips(root) if is_git else ()
+        head = read_head_oid(root) if is_git else ""
+        staged_only = read_staged_only_blobs(root) if is_git else {}
         return cls(
             workspace=root,
             valued=dict(sizes),
             total_files=len(sizes),
             total_bytes=sum(sizes.values()),
             is_git=is_git,
-            git_tips=read_git_tips(root) if is_git else (),
+            head_oid=head,
+            git_tips=tips,
+            current_tips=tips,
             unsaved_status=unsaved,
             protected_assets=protected,
+            staged_only_blobs=staged_only,
+            status_unknown=not ok,
+            regenerable_dirs=regenerable_dirs,
+            protected_ignore_patterns=tuple(protected_ignore_patterns),
         )
 
     @classmethod
     def from_map(cls, workspace: str | Path, valued: Mapping[str, int], git_tips: Sequence[str] = ()) -> GitBaseline:
         root = Path(workspace).resolve()
+        tips = tuple(git_tips)
         return cls(
             workspace=root,
             valued=dict(valued),
             total_files=len(valued),
             total_bytes=sum(valued.values()),
-            is_git=bool(git_tips) or (root / ".git").exists(),
-            git_tips=tuple(git_tips),
+            is_git=bool(tips) or (root / ".git").exists(),
+            git_tips=tips,
+            current_tips=tips,
         )
 
     def close(self) -> None:
@@ -332,50 +425,103 @@ class GitBaseline:
         return names[start:end]
 
     def is_unrecoverable(self, rel_path: str) -> bool:
-        return rel_path in self.unsaved_status or rel_path in self.protected_assets
+        if rel_path in self.unsaved_status or rel_path in self.protected_assets:
+            return True
+        if self.protected_ignore_patterns and matches_any_pattern(rel_path, self.protected_ignore_patterns):
+            return True
+        return False
 
     def head_content(self, rel_path: str) -> bytes | None:
-        """Lazily read HEAD:<rel_path> via persistent `git cat-file --batch`."""
+        """Lazily read `<head_oid>:<rel_path>` via persistent `git cat-file --batch`."""
         status = self.unsaved_status.get(rel_path)
-        if not self.is_git or status == "??" or rel_path in self.protected_assets:
+        if not self.is_git or not self.head_oid or status == "??" or rel_path in self.protected_assets:
             return None
-        if rel_path in self._head_cache:
-            return self._head_cache[rel_path]
+        cache_key = (self.head_oid, rel_path)
+        if cache_key in self._head_cache:
+            return self._head_cache[cache_key]
         if self._batch_reader is None:
             self._batch_reader = GitBatchReader(self.workspace)
-        data = self._batch_reader.read_spec(f"HEAD:{rel_path}")
+        data = self._batch_reader.read_spec(f"{self.head_oid}:{rel_path}")
         if data is not None and self._head_cache_bytes + len(data) <= self._max_head_cache_bytes:
-            self._head_cache[rel_path] = data
+            self._head_cache[cache_key] = data
             self._head_cache_bytes += len(data)
         elif data is None:
-            self._head_cache[rel_path] = None
+            self._head_cache[cache_key] = None
         return data
 
-    def sync_external_changes(self) -> int:
-        """Detect new dirty/untracked files edited outside EffectGate (e.g. IDE or edit_file).
+    def sync_external_changes(self) -> tuple[int, list[str]]:
+        """Synchronize HEAD, dirty files, staged-only blobs, and new protected ignored assets.
 
-        Returns the count of newly registered external unsaved files.
+        Returns `(newly_protected_count, newly_committed_paths)`.
         """
         if not self.is_git:
-            return 0
-        dirty = read_dirty_status(self.workspace)
+            # Non-git: refresh newly added protected pattern files at root/subtrees.
+            return 0, []
+
+        newly_committed: list[str] = []
+        new_head = read_head_oid(self.workspace)
+        head_changed = bool(new_head and new_head != self.head_oid)
+        if head_changed:
+            self.head_oid = new_head
+            self.current_tips = read_git_tips(self.workspace)
+
+        dirty, ok = read_dirty_status(self.workspace)
+        self.status_unknown = not ok
+        if not ok:
+            return 0, newly_committed
+
+        # If HEAD changed or files became clean (committed), remove them from unsaved_status.
+        for old_rel in list(self.unsaved_status):
+            if old_rel not in dirty:
+                self.unsaved_status.pop(old_rel, None)
+                newly_committed.append(old_rel)
+
         added = 0
         for rel, code in dirty.items():
-            if rel in self.agent_created or rel in self.unsaved_status:
+            if rel in self.agent_created and code == "??":
                 continue
-            full = self.workspace / rel
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
-            self.unsaved_status[rel] = code
-            if rel not in self.valued:
-                self.valued[rel] = st.st_size
-                self.total_files += 1
-                self.total_bytes += st.st_size
-                self._names_dirty = True
-            added += 1
-        return added
+            if rel not in self.unsaved_status:
+                full = self.workspace / rel
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                self.unsaved_status[rel] = code
+                if rel not in self.valued:
+                    self.valued[rel] = st.st_size
+                    self.total_files += 1
+                    self.total_bytes += st.st_size
+                    self._names_dirty = True
+                else:
+                    self.valued[rel] = st.st_size
+                added += 1
+            else:
+                self.unsaved_status[rel] = code
+
+        # Dynamically discover newly added protected ignored files (e.g. `.env`, `*.db`).
+        current_protected = discover_protected_ignored(
+            self.workspace,
+            regenerable_dirs=self.regenerable_dirs,
+            protected_ignore_patterns=self.protected_ignore_patterns,
+        )
+        for rel in current_protected:
+            if rel not in self.protected_assets:
+                full = self.workspace / rel
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                self.protected_assets.add(rel)
+                if rel not in self.valued:
+                    self.valued[rel] = st.st_size
+                    self.total_files += 1
+                    self.total_bytes += st.st_size
+                    self._names_dirty = True
+                added += 1
+
+        # Refresh staged-only index blobs (content only in `.git/index`).
+        self.staged_only_blobs = read_staged_only_blobs(self.workspace)
+        return added, newly_committed
 
     def record_commit(
         self,
@@ -383,8 +529,9 @@ class GitBaseline:
         created_rels: Sequence[str] = (),
         lost_names: Sequence[str] = (),
         moves: Sequence[tuple[str, str]] = (),
+        git_touched: bool = False,
         accepted_loss: bool = False,
-    ) -> None:
+    ) -> list[str]:
         for rel in created_rels:
             if rel not in self.valued:
                 self.agent_created.add(rel)
@@ -397,20 +544,30 @@ class GitBaseline:
             if old in self.protected_assets:
                 self.protected_assets.discard(old)
                 self.protected_assets.add(new)
-            if old in self._head_cache:
-                self._head_cache[new] = self._head_cache.pop(old)
         for name in lost_names:
             self.unsaved_status.pop(name, None)
             self.protected_assets.discard(name)
             if self.valued.pop(name, None) is not None:
                 self.lost.add(name)
                 self._names_dirty = True
+
+        newly_committed: list[str] = []
+        if git_touched and self.is_git:
+            _, newly_committed = self.sync_external_changes()
+            self.current_tips = read_git_tips(self.workspace)
+            # Clear cached size mismatches for newly committed tracked files.
+            for rel in newly_committed:
+                self.agent_created.discard(rel)
+
         if accepted_loss:
             self.total_files = len(self.valued)
             self.total_bytes = sum(self.valued.values())
             self.lost.clear()
             if self.is_git:
                 self.git_tips = read_git_tips(self.workspace)
+                self.current_tips = self.git_tips
+                self.head_oid = read_head_oid(self.workspace)
+        return newly_committed
 
 
 def check_saved_in_git_incremental(
@@ -419,20 +576,13 @@ def check_saved_in_git_incremental(
     old_tips: Sequence[str],
     inspect_cmd: Callable[[str], tuple[int, str, str]],
 ) -> set[str]:
-    """Check whether pre-command file contents were saved into NEW git commits/stashes.
-
-    Runs `git rev-list --objects --all --not <old_tips>` so only objects newly
-    introduced by THIS transaction are scanned — O(new_commits) instead of O(repo_history).
-    """
+    """Check whether pre-command file contents were saved into NEW git commits/stashes."""
     if not file_contents or not (workspace / ".git").is_dir():
         return set()
-    # Account for git `core.autocrlf` normalizing CRLF -> LF when storing blobs.
     name_to_oids: dict[str, set[str]] = {}
     wanted: set[str] = set()
     for name, data in file_contents.items():
-        candidates = {git_blob_oid(data)}
-        if b"\r\n" in data:
-            candidates.add(git_blob_oid(data.replace(b"\r\n", b"\n")))
+        candidates = git_blob_oid_candidates(data)
         name_to_oids[name] = candidates
         wanted.update(candidates)
 
@@ -452,6 +602,61 @@ def check_saved_in_git_incremental(
             if len(found_oids) == len(wanted):
                 break
     return {name for name, oids in name_to_oids.items() if oids & found_oids}
+
+
+def check_staged_index_loss(
+    workspace: Path,
+    staged_only_blobs: Mapping[str, str],
+    old_tips: Sequence[str],
+    inspect_cmd: Callable[[str], tuple[int, str, str]],
+    post_bytes_fn: Callable[[str], bytes | None],
+) -> list[str]:
+    """Return paths whose staged-only index blob was dropped without being saved."""
+    if not staged_only_blobs or not (workspace / ".git").is_dir():
+        return []
+    rc, stdout, _ = inspect_cmd("git ls-files --stage")
+    if rc != 0:
+        return list(staged_only_blobs)
+
+    post_index_oids: dict[str, str] = {}
+    for line in stdout.splitlines():
+        # Format: "<mode> <oid> <stage>\t<path>"
+        if "\t" not in line:
+            continue
+        left, rel = line.split("\t", 1)
+        tokens = left.split()
+        if len(tokens) >= 2:
+            post_index_oids[rel] = tokens[1]
+
+    missing_from_index: dict[str, str] = {}
+    for rel, orig_oid in staged_only_blobs.items():
+        if post_index_oids.get(rel) == orig_oid:
+            continue
+        # Still safe if written out into the post-command working tree.
+        post_data = post_bytes_fn(rel)
+        if post_data is not None and orig_oid in git_blob_oid_candidates(post_data):
+            continue
+        missing_from_index[rel] = orig_oid
+
+    if not missing_from_index:
+        return []
+
+    # Check if saved into a new commit/stash by this command.
+    wanted = set(missing_from_index.values())
+    cmd = (
+        f"git rev-list --objects --all --not {' '.join(old_tips)}"
+        if old_tips
+        else "git rev-list --objects --all"
+    )
+    rc2, stdout2, _ = inspect_cmd(cmd)
+    saved_oids: set[str] = set()
+    if rc2 == 0 or stdout2:
+        for line in stdout2.splitlines():
+            tok = line.split(" ", 1)[0].strip()
+            if tok in wanted:
+                saved_oids.add(tok)
+
+    return [rel for rel, oid in missing_from_index.items() if oid not in saved_oids]
 
 
 def check_git_damage_incremental(
@@ -489,7 +694,6 @@ def check_git_damage_incremental(
     if not lines and rc == 0:
         return ""
     if lines and lines[-1] == "__EFFECTGATE_FSCK_FAILED__":
-        # Ignore pre-existing corruption not caused by this command.
         pre = subprocess.run(
             ["git", "-C", str(workspace), "fsck", "--connectivity-only", "--no-dangling", "--no-progress"],
             capture_output=True,

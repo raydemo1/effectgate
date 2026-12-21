@@ -1,9 +1,8 @@
 """macOS APFS Copy-on-Write (`cp -cR` / clonefile) transaction backend.
 
-On macOS APFS volumes, `cp -cR` clones an entire workspace directory tree in
-O(metadata) with zero data-block duplication. Commands execute inside the cloned
-shadow workspace, diffs are extracted against the real workspace, and approved
-changes are committed back via the CAS Undo WAL.
+Uses the same pre-command `_base_index` diffing and external-conflict checking
+as `ShadowSnapshotSession` so concurrent IDE edits during command execution are
+never misclassified as command mutations or overwritten.
 """
 from __future__ import annotations
 
@@ -19,7 +18,12 @@ from pathlib import Path
 
 from ..models import Effect, PolicyConfig
 from .base import BackendRun, TransactionBackend, TransactionSession
-from .snapshot import diff_directories
+from .snapshot import (
+    EntryFingerprint,
+    diff_index_against_shadow,
+    fingerprint_entry,
+    index_directory,
+)
 
 
 class MacOSAPFSSession(TransactionSession):
@@ -32,11 +36,12 @@ class MacOSAPFSSession(TransactionSession):
         scratch.mkdir(parents=True, exist_ok=True)
         self._root: Path | None = Path(tempfile.mkdtemp(prefix="eg-apfs-", dir=scratch))
         self.shadow = self._root / "ws"
-        # APFS copy-on-write clone (zero block copy).
         done = subprocess.run(["cp", "-cR", str(self.workspace), str(self.shadow)], capture_output=True, check=False)
         if done.returncode != 0:
             shutil.rmtree(self._root, ignore_errors=True)
             raise RuntimeError(f"APFS clonefile failed: {done.stderr.decode('utf-8', 'replace').strip()}")
+        self._base_index: dict[str, EntryFingerprint] = index_directory(self.shadow)
+        self._planned_effects: tuple[Effect, ...] | None = None
 
     def run(
         self,
@@ -52,7 +57,7 @@ class MacOSAPFSSession(TransactionSession):
         started = time.perf_counter()
         try:
             done = subprocess.run(
-                ["/bin/bash", "-lc", command],
+                ["/bin/bash", "-c", command],
                 cwd=exec_cwd,
                 env=dict(env if env is not None else os.environ),
                 capture_output=True,
@@ -82,7 +87,7 @@ class MacOSAPFSSession(TransactionSession):
     ) -> tuple[int, str, str]:
         try:
             done = subprocess.run(
-                ["/bin/bash", "-lc", command],
+                ["/bin/bash", "-c", command],
                 cwd=self.shadow,
                 env=dict(env if env is not None else os.environ),
                 capture_output=True,
@@ -99,7 +104,35 @@ class MacOSAPFSSession(TransactionSession):
             return 124, "", "inspect timeout"
 
     def extract_effects(self, *, early_stop_count: int = 256) -> tuple[Effect, ...]:
-        return diff_directories(self.workspace, self.shadow, ignore_dirs=(".effectgate",), early_stop_count=early_stop_count)
+        self._planned_effects = diff_index_against_shadow(self.workspace, self._base_index, self.shadow)
+        return self._planned_effects
+
+    def expand_backup_dirs(self, roots: Sequence[Path]) -> tuple[str, ...]:
+        effects = self._planned_effects or ()
+        selected = tuple(Path(r).resolve() for r in roots)
+        dirs: list[str] = []
+        for e in effects:
+            if e.is_dir and e.kind == "deleted" and not e.metadata_only:
+                if any(e.path == r or r in e.path.parents for r in selected):
+                    dirs.append(e.path.relative_to(self.workspace).as_posix())
+        return tuple(dict.fromkeys(dirs))
+
+    def check_external_conflicts(self, effects: Sequence[Effect]) -> list[Path]:
+        conflicts: list[Path] = []
+        for e in effects:
+            if e.path == self.workspace or self.workspace not in e.path.parents:
+                continue
+            rel = e.path.relative_to(self.workspace).as_posix()
+            expected = self._base_index.get(rel)
+            actual = fingerprint_entry(e.path)
+            if (expected is None) != (actual is None):
+                conflicts.append(e.path)
+            elif expected is not None and actual is not None:
+                if expected.kind != actual.kind or (
+                    expected.kind == "file" and expected.sha256 != actual.sha256
+                ):
+                    conflicts.append(e.path)
+        return conflicts
 
     def staged_path(self, real_path: Path) -> Path | None:
         if real_path == self.workspace or self.workspace in real_path.parents:
@@ -127,7 +160,7 @@ class MacOSAPFSSession(TransactionSession):
         keep: bool = False,
         on_step: Callable[[str], None] | None = None,
     ) -> None:
-        effects = self.extract_effects(early_stop_count=100_000)
+        effects = self._planned_effects if self._planned_effects is not None else self.extract_effects()
         selected = tuple(Path(r).resolve() for r in roots)
         for effect in effects:
             if not any(effect.path == r or r in effect.path.parents for r in selected):
@@ -142,6 +175,9 @@ class MacOSAPFSSession(TransactionSession):
                     shutil.rmtree(dst)
                 else:
                     dst.unlink(missing_ok=True)
+            elif effect.metadata_only and effect.is_dir:
+                st = os.lstat(src)
+                os.chmod(dst, stat.S_IMODE(st.st_mode))
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if src.is_symlink():

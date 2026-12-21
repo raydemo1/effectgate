@@ -1,8 +1,7 @@
-"""Core EffectGate orchestrator: ACID commit via CAS WAL, conflict detection, hold/approve/rollback."""
+"""Core EffectGate orchestrator: WAL-backed commit, conflict checks, hold/approve/rollback."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import tempfile
@@ -16,7 +15,7 @@ from pathlib import Path
 from .backends import TransactionBackend, TransactionSession, diagnose_backends, select_backend
 from .cas import WALManager
 from .git_probe import GitBaseline
-from .models import Effect, EffectScope, EffectVerdict, PolicyConfig, RunResult
+from .models import Effect, EffectScope, EffectVerdict, PolicyConfig, RunResult, StageTimings
 from .policy import (
     HOLD,
     EffectInspector,
@@ -25,6 +24,7 @@ from .policy import (
     describe_verdict,
     format_review_lines,
     hold_verdict,
+    redact_command_text,
 )
 
 
@@ -137,10 +137,16 @@ class EffectGate:
         tx_id = f"tx_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         exec_cwd = Path(cwd).resolve() if cwd else self.workspace
 
-        t0 = time.perf_counter()
+        t_total_start = time.perf_counter()
+
+        # Stage 1: Baseline capture & external-edit sync.
+        t_sync = time.perf_counter()
         base = self.baseline
         if sync_external:
-            base.sync_external_changes()
+            _, newly_committed = base.sync_external_changes()
+            for rel in newly_committed:
+                self.wal.clear_origin(rel)
+        baseline_sync_ms = (time.perf_counter() - t_sync) * 1000.0
 
         home = Path(os.path.expanduser("~")).resolve()
         ephemeral = [Path(os.environ.get("XDG_CACHE_HOME", home / ".cache")).resolve()]
@@ -154,6 +160,8 @@ class EffectGate:
         with self._lock:
             started_seq = self._commit_seq
 
+        # Stage 2: Backend session preparation.
+        t_prep = time.perf_counter()
         session = self.backend.create_session(
             workspace=self.workspace,
             scratch=self.tx_scratch,
@@ -162,8 +170,10 @@ class EffectGate:
             private_tmp=self.private_tmp,
             writable_grants=tuple(Path(g).resolve() for g in grants),
         )
+        prepare_ms = (time.perf_counter() - t_prep) * 1000.0
 
         try:
+            # Stage 3: Command execution.
             run_out = session.run(
                 command,
                 cwd=exec_cwd,
@@ -171,8 +181,9 @@ class EffectGate:
                 timeout=timeout,
                 read_only=read_only,
             )
-            post_start = time.perf_counter()
 
+            # Stage 4: Effect extraction, policy evaluation, conflict check, and WAL commit.
+            t_post = time.perf_counter()
             if read_only:
                 effects: tuple[Effect, ...] = ()
             else:
@@ -203,23 +214,27 @@ class EffectGate:
             with self._lock:
                 if verdict.commits:
                     overlapped = self._overlapping_paths(verdict.committed, started_seq)
+                    if not overlapped:
+                        overlapped = session.check_external_conflicts(verdict.committed)
                     if overlapped:
                         sample = ", ".join(str(p) for p in overlapped[:3])
                         verdict = hold_verdict(
                             verdict,
-                            f"concurrent commit modified the same path(s) while this command ran: {sample}",
+                            f"concurrent modification touched the same path(s) while this command ran: {sample}",
                         )
 
                 pending_hold = bool(verdict.held)
                 if verdict.commits:
                     committed_ws_rels = self._workspace_rel_paths(verdict.committed)
-                    if committed_ws_rels:
-                        self._acid_apply(
+                    expand_dirs = session.expand_backup_dirs(verdict.roots)
+                    if committed_ws_rels or expand_dirs:
+                        self._wal_apply(
                             tx_id=tx_id,
                             command=command,
                             session=session,
                             roots=verdict.roots,
                             rel_paths=committed_ws_rels,
+                            expand_dirs=expand_dirs,
                             verdict=verdict,
                             keep=pending_hold,
                             on_step=on_commit_step,
@@ -234,17 +249,22 @@ class EffectGate:
                         for e in verdict.committed
                         if e.kind == "created" and _within(e.path, self.workspace) and e.path != self.workspace
                     ]
-                    base.record_commit(
+                    git_touched = any(_within(e.path, self.workspace / ".git") for e in verdict.committed)
+                    committed_rels = base.record_commit(
                         created_rels=created_rels,
                         lost_names=verdict.lost_names,
                         moves=verdict.moves,
+                        git_touched=git_touched,
                     )
+                    for rel in committed_rels:
+                        self.wal.clear_origin(rel)
 
                 if pending_hold:
                     final_state = "HELD"
                     review_lines = format_review_lines(
                         verdict,
                         scope,
+                        config=self.config,
                         staged_fn=session.staged_path,
                         pre_bytes_fn=session.pre_bytes,
                     )
@@ -263,10 +283,38 @@ class EffectGate:
                         session.discard()
                         final_state = "DISCARDED"
 
-            overhead_ms = (time.perf_counter() - post_start) * 1000.0
+            post_ms = (time.perf_counter() - t_post) * 1000.0
             notice = describe_verdict(verdict, backend=session.backend_name)
 
-            result = RunResult(
+            # Stage 5: Audit persistence (with sensitive command/diff redaction).
+            t_audit = time.perf_counter()
+            self.wal.append_audit({
+                "tx_id": tx_id,
+                "timestamp": time.time(),
+                "command": redact_command_text(command),
+                "backend": session.backend_name,
+                "state": final_state,
+                "returncode": run_out.returncode,
+                "duration_ms": round(run_out.duration_ms, 2),
+                "action": verdict.action,
+                "reasons": list(verdict.reasons),
+                "triggered_rules": list(verdict.triggered_rules),
+                "rollback_available": rollback_available,
+                "review_lines": list(review_lines),
+            })
+            audit_ms = (time.perf_counter() - t_audit) * 1000.0
+            total_ms = (time.perf_counter() - t_total_start) * 1000.0
+
+            timings = StageTimings(
+                baseline_sync_ms=baseline_sync_ms,
+                prepare_ms=prepare_ms,
+                exec_ms=run_out.duration_ms,
+                post_ms=post_ms,
+                audit_ms=audit_ms,
+                total_ms=total_ms,
+            )
+
+            return RunResult(
                 tx_id=tx_id,
                 command=command,
                 backend=session.backend_name,
@@ -276,33 +324,18 @@ class EffectGate:
                 stderr=run_out.stderr,
                 timed_out=run_out.timed_out,
                 duration_ms=run_out.duration_ms,
-                overhead_ms=overhead_ms,
+                overhead_ms=timings.overhead_ms,
                 verdict=verdict,
                 notice=notice,
                 review_lines=review_lines,
                 rollback_available=rollback_available,
+                timings=timings,
             )
-            self.wal.append_audit({
-                "tx_id": tx_id,
-                "timestamp": time.time(),
-                "command": command,
-                "backend": session.backend_name,
-                "state": final_state,
-                "returncode": run_out.returncode,
-                "duration_ms": round(run_out.duration_ms, 2),
-                "overhead_ms": round(overhead_ms, 2),
-                "action": verdict.action,
-                "reasons": list(verdict.reasons),
-                "triggered_rules": list(verdict.triggered_rules),
-                "rollback_available": rollback_available,
-                "review_lines": list(review_lines),
-            })
-            return result
         except BaseException:
             session.discard()
             raise
 
-    def _acid_apply(
+    def _wal_apply(
         self,
         *,
         tx_id: str,
@@ -310,24 +343,26 @@ class EffectGate:
         session: TransactionSession,
         roots: Sequence[Path],
         rel_paths: Sequence[str],
+        expand_dirs: Sequence[str],
         verdict: EffectVerdict,
         keep: bool,
         on_step: Callable[[str], None] | None = None,
     ) -> None:
-        self.wal.begin_apply(
-            tx_id,
-            command,
-            rel_paths,
-            backend=session.backend_name,
-            verdict_summary=verdict.summary(),
-        )
-        try:
-            session.apply(roots, keep=keep, on_step=on_step)
-            self.wal.mark_state(tx_id, "COMMITTED")
-        except BaseException:
-            # Crash-safe automatic rollback of partial writes.
-            self.wal.rollback(tx_id)
-            raise
+        with self.wal.tx_lock(tx_id):
+            self.wal.begin_apply(
+                tx_id,
+                redact_command_text(command),
+                rel_paths,
+                backend=session.backend_name,
+                expand_dirs=expand_dirs,
+                verdict_summary=verdict.summary(),
+            )
+            try:
+                session.apply(roots, keep=keep, on_step=on_step)
+                self.wal.mark_committed(tx_id)
+            except BaseException:
+                self.wal.rollback(tx_id, force=True, hold_lock=False)
+                raise
 
     def list_held(self) -> list[dict]:
         with self._lock:
@@ -362,6 +397,8 @@ class EffectGate:
             if entry is None:
                 raise KeyError(f"No held transaction: {tx_id}")
             overlapped = self._overlapping_paths(entry.verdict.held, entry.commit_seq)
+            if not overlapped:
+                overlapped = entry.session.check_external_conflicts(entry.verdict.held)
             if overlapped:
                 entry.session.discard()
                 sample = ", ".join(str(p) for p in overlapped[:3])
@@ -371,15 +408,17 @@ class EffectGate:
 
             roots = tuple(dict.fromkeys(e.path for e in entry.verdict.held))
             rel_paths = self._workspace_rel_paths(entry.verdict.held)
+            expand_dirs = entry.session.expand_backup_dirs(roots)
             final_verdict = approve_verdict(entry.verdict)
 
-            if rel_paths:
-                self._acid_apply(
+            if rel_paths or expand_dirs:
+                self._wal_apply(
                     tx_id=tx_id,
                     command=entry.command,
                     session=entry.session,
                     roots=roots,
                     rel_paths=rel_paths,
+                    expand_dirs=expand_dirs,
                     verdict=final_verdict,
                     keep=False,
                 )
@@ -388,26 +427,31 @@ class EffectGate:
 
             self._record_commit(roots)
             if self._baseline is not None:
-                self._baseline.record_commit(
+                git_touched = any(_within(e.path, self.workspace / ".git") for e in entry.verdict.held)
+                committed_rels = self._baseline.record_commit(
                     lost_names=final_verdict.lost_names,
                     moves=final_verdict.moves,
+                    git_touched=git_touched,
                     accepted_loss=(entry.verdict.action == HOLD),
                 )
+                for rel in committed_rels:
+                    self.wal.clear_origin(rel)
+
             notice = describe_verdict(final_verdict, decision=decision, backend=entry.session.backend_name)
             self.wal.append_audit({
                 "tx_id": tx_id,
                 "timestamp": time.time(),
-                "command": entry.command,
+                "command": redact_command_text(entry.command),
                 "state": "COMMITTED",
                 "decision": decision,
-                "rollback_available": bool(rel_paths),
+                "rollback_available": bool(rel_paths or expand_dirs),
             })
             return {
                 "tx_id": tx_id,
                 "state": "COMMITTED",
                 "approved": True,
                 "message": notice,
-                "rollback_available": bool(rel_paths),
+                "rollback_available": bool(rel_paths or expand_dirs),
             }
 
     def discard(self, tx_id: str, *, decision: str = "Discarded by human") -> dict:
@@ -419,27 +463,27 @@ class EffectGate:
             self.wal.append_audit({
                 "tx_id": tx_id,
                 "timestamp": time.time(),
-                "command": entry.command,
+                "command": redact_command_text(entry.command),
                 "state": "DISCARDED",
                 "decision": decision,
             })
             return {"tx_id": tx_id, "state": "DISCARDED", "message": decision}
 
-    def rollback(self, tx_id: str) -> dict:
-        """Instantly revert any previously committed transaction using the CAS Undo WAL."""
+    def rollback(self, tx_id: str, *, force: bool = False) -> dict:
+        """Conflict-checked rollback via the CAS Undo WAL."""
         with self._lock:
-            rec = self.wal.rollback(tx_id)
-            # Refresh baseline after rollback so future loss accounting stays accurate.
-            if self._baseline is not None:
-                self._baseline.close()
-                self._baseline = None
-            self.wal.append_audit({
-                "tx_id": tx_id,
-                "timestamp": time.time(),
-                "command": rec.get("command", ""),
-                "state": "ROLLED_BACK",
-                "decision": "Rolled back via CAS Undo WAL",
-            })
+            rec = self.wal.rollback(tx_id, force=force)
+            if rec.get("state") == "ROLLED_BACK":
+                if self._baseline is not None:
+                    self._baseline.close()
+                    self._baseline = None
+                self.wal.append_audit({
+                    "tx_id": tx_id,
+                    "timestamp": time.time(),
+                    "command": rec.get("command", ""),
+                    "state": "ROLLED_BACK",
+                    "decision": "Rolled back via CAS Undo WAL" + (" (forced)" if force else ""),
+                })
             return rec
 
     def _workspace_rel_paths(self, effects: Sequence[Effect]) -> list[str]:

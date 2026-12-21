@@ -45,11 +45,11 @@ def run_chaos_suite() -> dict:
 
             steps_seen = 0
 
-            def _fault_injector(step: str) -> None:
+            def _fault_injector(step: str, limit: int = fail_at) -> None:
                 nonlocal steps_seen
                 steps_seen += 1
-                if steps_seen == fail_at:
-                    raise RuntimeError(f"INJECTED_CRASH_AT_STEP_{fail_at}:{step}")
+                if steps_seen == limit:
+                    raise RuntimeError(f"INJECTED_CRASH_AT_STEP_{limit}:{step}")
 
             cmd = (
                 "python -c \""

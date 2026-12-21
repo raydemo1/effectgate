@@ -1,8 +1,8 @@
 """Claude Code & Codex PreToolUse Hook adapter.
 
 Bridges existing coding agents to EffectGate without modifying the host agent:
-- `rewrite` mode: transforms Bash tool calls into `effectgate run -- <cmd>` via
-  Claude Code's `hookSpecificOutput.updatedInput` protocol.
+- `rewrite` mode: transforms Bash tool calls into
+  `effectgate --workspace <ws> run -- <cmd>` via `updatedInput`.
 - `intercept` mode: runs the command directly through EffectGate and denies the
   raw host bash invocation with the exact effect outcome & diff.
 """
@@ -35,14 +35,14 @@ def process_pre_tool_use(
     if not command:
         return {"continue": True}
 
-    # Prevent recursive re-wrapping if already wrapped by EffectGate.
     if command.startswith("effectgate ") or " -m effectgate " in command:
         return {"continue": True}
 
     ws = Path(workspace or payload.get("cwd") or Path.cwd()).resolve()
 
     if mode == "rewrite":
-        wrapped = f"effectgate run --workspace {shlex.quote(str(ws))} -- {command}"
+        # Global options MUST precede the subcommand so EffectGate's CLI parser accepts them.
+        wrapped = f"effectgate --workspace {shlex.quote(str(ws))} run -- {command}"
         updated = dict(tool_input)
         updated["command"] = wrapped
         return {
@@ -53,7 +53,6 @@ def process_pre_tool_use(
             }
         }
 
-    # Direct intercept mode: run inside EffectGate and return exact outcome.
     with EffectGate(ws, config=PolicyConfig(), backend=backend) as gate:
         res = gate.run(command)
     if res.verdict.action == "hold":
