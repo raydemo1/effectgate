@@ -28,7 +28,8 @@ from .snapshot import (
 
 class MacOSAPFSSession(TransactionSession):
     backend_name = "macos_apfs"
-    is_pre_exec_isolated = True
+    # APFS clonefile provides CoW workspace staging, not OS-level Seatbelt/namespace confinement.
+    is_pre_exec_isolated = False
 
     def __init__(self, *, workspace: Path, scratch: Path, config: PolicyConfig) -> None:
         self.workspace = workspace.resolve()
@@ -102,6 +103,9 @@ class MacOSAPFSSession(TransactionSession):
             )
         except subprocess.TimeoutExpired:
             return 124, "", "inspect timeout"
+
+    def edit_root(self) -> Path:
+        return self.shadow
 
     def extract_effects(self, *, early_stop_count: int = 256) -> tuple[Effect, ...]:
         self._planned_effects = diff_index_against_shadow(self.workspace, self._base_index, self.shadow)
@@ -237,7 +241,8 @@ class MacOSAPFSSession(TransactionSession):
 
 class MacOSAPFSBackend(TransactionBackend):
     name = "macos_apfs"
-    is_pre_exec_isolated = True
+    # Honest boundary: no Seatbelt or network namespace confinement on macOS yet.
+    is_pre_exec_isolated = False
 
     def is_available(self, scratch: Path) -> tuple[bool, str]:
         if sys.platform != "darwin":

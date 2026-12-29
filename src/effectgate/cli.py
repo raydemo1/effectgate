@@ -154,7 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_sub_opts(p_inst)
     p_inst.add_argument("target", choices=["claude-code", "claude-desktop", "cursor", "codex", "skill"])
     p_inst.add_argument("--scope", default="project", choices=["project", "user"])
-    p_inst.add_argument("--mode", default="rewrite", choices=["rewrite", "intercept"])
+    p_inst.add_argument("--mode", choices=["mcp", "rewrite", "intercept"],
+                        help="Project default: mcp. Legacy Claude Bash hooks: rewrite or intercept.")
     p_inst.add_argument("--allow-network", action="store_true")
     p_inst.add_argument("--no-skill", action="store_true", help="Skip installing the Agent SKILL.md")
     p_inst.add_argument("--dest", default=None, help="Override destination file/directory path")
@@ -173,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Start stdio MCP server")
     _add_common_sub_opts(p_mcp)
     p_mcp.add_argument("--allow-network", action="store_true")
+    p_mcp.add_argument(
+        "--allow-mcp-approve",
+        action="store_true",
+        help="Expose tx_approve and forced rollback over MCP (disabled by default to prevent agent self-approval)",
+    )
 
     p_hook = sub.add_parser("hook", help="Claude Code PreToolUse hook entrypoint (reads stdin JSON)")
     _add_common_sub_opts(p_hook)
@@ -252,7 +258,13 @@ def main(argv: list[str] | None = None) -> int:
         return run_deterministic_demo(backend=backend)
 
     if args.subcommand == "mcp":
-        run_mcp_stdio(ws, state_dir=state_dir, backend=backend, allow_network=args.allow_network)
+        run_mcp_stdio(
+            ws,
+            state_dir=state_dir,
+            backend=backend,
+            allow_network=args.allow_network,
+            allow_mcp_approve=args.allow_mcp_approve,
+        )
         return 0
 
     if args.subcommand == "hook":

@@ -478,6 +478,9 @@ class LinuxOverlaySession(TransactionSession):
         except subprocess.TimeoutExpired:
             return 124, "", "inspect timeout"
 
+    def edit_root(self) -> Path:
+        return self.layers[0].upper
+
     def extract_effects(self, *, early_stop_count: int = 256) -> tuple[Effect, ...]:
         found: list[Effect] = []
         for layer in self.layers:

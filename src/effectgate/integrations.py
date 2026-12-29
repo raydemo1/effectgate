@@ -41,10 +41,11 @@ EffectGate wraps shell commands inside an isolated Copy-on-Write transaction, ev
 ## 1. How to Execute Commands Safely
 
 - **When the `effectgate` MCP server is available**:
-  - Prefer `safe_exec(command=..., cwd=..., read_only=...)` instead of raw shell tools for commands that create, modify, move, or delete files or mutate Git state (`git checkout`, `git reset`, `git clean`, `rm`, migrations, bulk refactors).
+  - Call `safe_exec(command=...)` for shell commands and `safe_edit(file_path=..., old_string=..., new_string=...)` for literal edits. Omit old_string only to create a new file. Use workspace-relative paths.
+  - The project guard rejects native Bash, Edit, Write and apply_patch before execution. If rejected, use the corresponding protected tool. A HELD result means stop and request human review.
   - Pass `read_only=true` for pure inspection commands (`ls`, `rg`, `git status`, `git diff`, `pytest` when no fixture writes are needed) for lowest overhead.
 - **When using a CLI shell (or Claude Code with `PreToolUse` hook)**:
-  - If the `PreToolUse` hook is installed, Bash commands are automatically routed through `effectgate --workspace <ws> run -- <cmd>`.
+  - Only the legacy Claude `--mode rewrite` hook wraps Bash automatically with `effectgate --workspace <ws> run -- <cmd>`.
   - Otherwise invoke directly:
     ```bash
     effectgate --workspace . run -- <command>
@@ -92,7 +93,7 @@ If EffectGate is not yet wired into the user's client, suggest:
 - `effectgate install claude-code` — configure Claude Code `PreToolUse` hook, `.mcp.json`, and this Skill.
 - `effectgate install claude-desktop` — register the MCP server in Claude Desktop.
 - `effectgate install cursor` — configure `.cursor/mcp.json` and this Skill.
-- `effectgate install codex` — configure Codex MCP server and this Skill.
+- `effectgate install codex` — configure Codex project hooks, MCP server and this Skill.
 """
 
 
@@ -196,19 +197,26 @@ def _update_json_file(
     }
 
 
+def _own_hook(handler: object) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    if handler.get("type") == "mcp_tool":
+        return handler.get("server") == "effectgate" and handler.get("tool") == "guard_native"
+    command = str(handler.get("command", ""))
+    return "effectgate" in command and " hook --mode " in command
+
+
 def _is_effectgate_hook_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
     hooks = entry.get("hooks")
     if not isinstance(hooks, list):
         return False
-    return any(
-        isinstance(h, dict) and "effectgate" in str(h.get("command", ""))
-        for h in hooks
-    )
+    return any(_own_hook(h) for h in hooks)
 
 
 def _merge_claude_hook(data: dict, *, mode: str) -> dict:
+    _remove_claude_hook(data)
     hooks_root = data.setdefault("hooks", {})
     if not isinstance(hooks_root, dict):
         hooks_root = {}
@@ -217,12 +225,14 @@ def _merge_claude_hook(data: dict, *, mode: str) -> dict:
     if not isinstance(pre_list, list):
         pre_list = []
         hooks_root["PreToolUse"] = pre_list
-    filtered = [item for item in pre_list if not _is_effectgate_hook_entry(item)]
-    filtered.append({
-        "matcher": "Bash",
-        "hooks": [{"type": "command", "command": build_hook_command(mode)}],
-    })
-    hooks_root["PreToolUse"] = filtered
+    if mode == "mcp":
+        pre_list.append({
+            "matcher": "^(Bash|Edit|Write)$",
+            "hooks": [{"type": "mcp_tool", "server": "effectgate", "tool": "guard_native",
+                       "onFailure": "block"}],
+        })
+    else:
+        pre_list.append({"matcher": "Bash", "hooks": [{"type": "command", "command": build_hook_command(mode)}]})
     return data
 
 
@@ -233,7 +243,11 @@ def _remove_claude_hook(data: dict) -> dict:
     pre_list = hooks_root.get("PreToolUse")
     if not isinstance(pre_list, list):
         return data
-    hooks_root["PreToolUse"] = [item for item in pre_list if not _is_effectgate_hook_entry(item)]
+    for item in list(pre_list):
+        if _is_effectgate_hook_entry(item):
+            item["hooks"] = [h for h in item["hooks"] if not _own_hook(h)]
+            if not item["hooks"]:
+                pre_list.remove(item)
     if not hooks_root["PreToolUse"]:
         hooks_root.pop("PreToolUse", None)
     if not hooks_root:
@@ -257,19 +271,27 @@ def _remove_mcp_server(data: dict) -> dict:
     return data
 
 
-def _format_codex_toml_block(entry: dict) -> str:
+def _format_codex_toml_block(entry: dict, *, guard: bool) -> str:
     cmd = json.dumps(entry["command"])
     args = ", ".join(json.dumps(a) for a in entry["args"])
+    hook = (
+        'required = true\n'
+        '[[hooks.PreToolUse]]\n'
+        'matcher = "^(Bash|apply_patch)$"\n'
+        '[[hooks.PreToolUse.hooks]]\n'
+        'type = "mcp_tool"\nserver = "effectgate"\ntool = "guard_native"\n'
+    ) if guard else ""
     return (
         f"{_TOML_BEGIN}\n"
         "[mcp_servers.effectgate]\n"
         f"command = {cmd}\n"
         f"args = [{args}]\n"
+        f"{hook}"
         f"{_TOML_END}\n"
     )
 
 
-def _update_codex_toml(path: Path, entry: dict | None, *, dry_run: bool = False) -> dict:
+def _update_codex_toml(path: Path, entry: dict | None, *, dry_run: bool = False, guard: bool = False) -> dict:
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     tomllib.loads(existing)
     marker_re = re.compile(
@@ -281,7 +303,7 @@ def _update_codex_toml(path: Path, entry: dict | None, *, dry_run: bool = False)
         servers = tomllib.loads(cleaned).get("mcp_servers", {})
         if not isinstance(servers, dict) or "effectgate" in servers:
             raise ValueError(f"Existing unmanaged MCP configuration in {path}; no changes written")
-        block = _format_codex_toml_block(entry)
+        block = _format_codex_toml_block(entry, guard=guard)
         sep = "" if (not cleaned or cleaned.endswith("\n\n")) else ("\n" if cleaned.endswith("\n") else "\n\n")
         new_text = cleaned + sep + block
     else:
@@ -341,7 +363,7 @@ def install_integration(
     *,
     workspace: Path,
     scope: InstallScope = "project",
-    mode: str = "rewrite",
+    mode: str | None = None,
     allow_network: bool = False,
     backend: str = "auto",
     with_skill: bool = True,
@@ -350,6 +372,13 @@ def install_integration(
 ) -> dict:
     """Install EffectGate into a CLI or desktop coding agent with safe, idempotent merges."""
     ws = workspace.resolve()
+    if mode in {"rewrite", "intercept"} and target != "claude-code":
+        raise ValueError("Legacy Bash hook modes are only supported by Claude Code.")
+    if mode == "mcp" and target not in {"claude-code", "codex"}:
+        raise ValueError("The MCP guard requires Claude Code or Codex.")
+    if mode == "mcp" and scope != "project":
+        raise ValueError("The MCP guard must be bound to one project. Use --scope project.")
+    mode = mode or ("mcp" if scope == "project" else "rewrite")
     home = Path.home()
     mcp_entry = build_mcp_server_entry(ws, allow_network=allow_network, backend=backend)
     changes: list[dict] = []
@@ -389,7 +418,7 @@ def install_integration(
             changes.append(_update_skill_file(skill_path, target, install=True, dry_run=dry_run))
     elif target == "codex":
         toml_path = (ws / ".codex" / "config.toml") if scope == "project" else (home / ".codex" / "config.toml")
-        changes.append(_update_codex_toml(toml_path, mcp_entry, dry_run=dry_run))
+        changes.append(_update_codex_toml(toml_path, mcp_entry, dry_run=dry_run, guard=mode == "mcp"))
         if with_skill:
             skill_path = (
                 (ws / ".agents" / "skills" / "effectgate" / "SKILL.md")

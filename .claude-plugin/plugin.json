@@ -8,5 +8,6 @@
   "license": "MIT",
   "keywords": ["sandbox", "transactions", "rollback", "mcp", "hooks", "safety"],
   "hooks": "./hooks/hooks.json",
+  "mcpServers": { "effectgate": { "command": "effectgate", "args": ["mcp"] } },
   "skills": "./skills/"
 }

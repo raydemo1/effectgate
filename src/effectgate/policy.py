@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .cas import WALManager
 from .git_probe import (
+    AgentWriteRecord,
     GitBaseline,
     check_git_damage_incremental,
     check_saved_in_git_incremental,
@@ -79,6 +80,37 @@ def _split_units(content: bytes) -> list[str | bytes]:
         return [content[i : i + 512] for i in range(0, len(content), 512)]
 
 
+def _is_bloat_corruption(
+    old: bytes,
+    new: bytes,
+    *,
+    before: list[str | bytes] | None = None,
+    after: list[str | bytes] | None = None,
+    max_bloat_ratio: float = 2.5,
+    min_bloat_bytes: int = 64,
+) -> bool:
+    """Detect repetition padding / bloat corruption (e.g., `cat f f f > f`)."""
+    if len(old) < min_bloat_bytes or len(new) < len(old) * max_bloat_ratio:
+        return False
+    before_units = before if before is not None else _split_units(old)
+    after_units = after if after is not None else _split_units(new)
+    before_set = set(before_units)
+    added_units = [u for u in after_units if u not in before_set]
+    novel_unique = len(set(added_units))
+    extra_count = max(1, len(after_units) - len(before_units))
+    return novel_unique / extra_count < 0.15
+
+
+def _is_regular_utf8_text(data: bytes) -> bool:
+    if not data or b"\0" in data:
+        return False
+    try:
+        data.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def structural_kept_share(
     old: bytes,
     new: bytes,
@@ -99,13 +131,15 @@ def structural_kept_share(
     after = _split_units(new)
 
     # Anti-bloat corruption detection (e.g., `cat f f f > f` or repetition padding).
-    if len(old) >= min_bloat_bytes and len(new) >= len(old) * max_bloat_ratio:
-        before_set = set(before)
-        added_units = [u for u in after if u not in before_set]
-        novel_unique = len(set(added_units))
-        extra_count = max(1, len(after) - len(before))
-        if novel_unique / extra_count < 0.15:
-            return 0.0
+    if _is_bloat_corruption(
+        old,
+        new,
+        before=before,
+        after=after,
+        max_bloat_ratio=max_bloat_ratio,
+        min_bloat_bytes=min_bloat_bytes,
+    ):
+        return 0.0
 
     if besides is not None:
         base_units = _split_units(besides)
@@ -165,6 +199,8 @@ class EffectInspector:
         self._wal = wal
         self.budget = config.max_inspection_bytes
         self.budget_exceeded_paths: list[str] = []
+        self._last_pair: tuple[str, bytes, bytes] | None = None
+        self.intended: dict[str, str] = {}
 
     def _read_path(self, path: Path, *, rel_label: str = "") -> bytes | None:
         try:
@@ -239,6 +275,9 @@ class EffectInspector:
         if old_data is None:
             return None, "budget_exceeded"
 
+        self._last_pair = rel, old_data, new_data
+        self.intended[rel] = hashlib.sha256(new_data).hexdigest()
+
         shares: list[float] = [
             structural_kept_share(
                 old_data,
@@ -263,6 +302,63 @@ class EffectInspector:
                 )
 
         return min(shares), "ok"
+
+    def capture_creations(self, committed: Sequence[Effect]) -> None:
+        """Bind newly created files to staged bytes before apply moves them."""
+        for effect in committed:
+            if effect.kind != "created" or effect.is_dir or not effect.path.is_relative_to(self.workspace):
+                continue
+            rel = effect.path.relative_to(self.workspace).as_posix()
+            if rel.startswith(".git/"):
+                continue
+            staged = self._staged_path(effect.path)
+            if staged is not None:
+                content = self._read_path(staged)
+                if content is not None:
+                    self.intended[rel] = hashlib.sha256(content).hexdigest()
+
+    def check_agent_self_edit(
+        self,
+        rel: str,
+        record: AgentWriteRecord,
+        *,
+        committed: bytes | None,
+        tag: str,
+    ) -> tuple[bool, bool]:
+        """Check whether a modified file qualifies for narrow session self-edit exemption.
+
+        Returns `(exempt, revoke_record)`. Reuses bytes already loaded by `effective_kept()`
+        so verification is strictly O(touched) with zero extra disk reads.
+        """
+        if tag != "ok":
+            return False, False
+        if self._last_pair is None or self._last_pair[0] != rel:
+            return False, False
+        _, old_data, new_data = self._last_pair
+        if hashlib.sha256(old_data).hexdigest() != record.sha256:
+            return False, True
+        if not _is_regular_utf8_text(old_data) or not _is_regular_utf8_text(new_data):
+            return False, False
+        if _is_bloat_corruption(
+            old_data,
+            new_data,
+            max_bloat_ratio=self.config.max_bloat_ratio,
+            min_bloat_bytes=self.config.min_bloat_bytes,
+        ):
+            return False, False
+        if record.origin == "clean_tracked":
+            if committed is None:
+                return False, False
+            head_share = structural_kept_share(
+                committed,
+                new_data,
+                besides=None,
+                max_bloat_ratio=self.config.max_bloat_ratio,
+                min_bloat_bytes=self.config.min_bloat_bytes,
+            )
+            return head_share >= self.config.kept_share, False
+        # A new file has no HEAD anchor. Do not exempt a near-total truncation.
+        return len(new_data) >= self.config.kept_share * len(old_data), False
 
     def detect_relocations(self, lost_rels: Sequence[str]) -> dict[str, str]:
         if not lost_rels:
@@ -413,7 +509,24 @@ def decide_effects(
                 share, tag = None, "no_inspector"
 
             if share is not None and share < cfg.kept_share:
-                losses.append((effect, rel, size, True))
+                exempt = False
+                if (
+                    inspector is not None
+                    and rel in baseline.unsaved_status
+                    and not is_pattern_protected
+                    and rel not in baseline.protected_assets
+                    and rel in baseline.agent_writes
+                ):
+                    exempt, revoke = inspector.check_agent_self_edit(
+                        rel,
+                        baseline.agent_writes[rel],
+                        committed=committed,
+                        tag=tag,
+                    )
+                    if revoke:
+                        baseline.agent_writes.pop(rel, None)
+                if not exempt:
+                    losses.append((effect, rel, size, True))
             elif share is None and (baseline.is_unrecoverable(rel) or is_pattern_protected):
                 # Fail-closed: cannot inspect protected/unrecoverable file (e.g. >64 MiB DB).
                 unverified_protected.append(f"./{rel} ({tag})")

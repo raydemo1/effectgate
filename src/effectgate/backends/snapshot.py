@@ -28,7 +28,21 @@ from ..models import Effect, PolicyConfig
 from .base import BackendRun, TransactionBackend, TransactionSession
 
 _CHUNK = 65_536
-_IGNORE_DIRS = frozenset({".effectgate", "__pycache__"})
+_IGNORE_DIRS = frozenset({
+    ".effectgate",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    ".tox",
+    ".nox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".eggs",
+})
 
 
 @dataclass(frozen=True)
@@ -292,6 +306,9 @@ class ShadowSnapshotSession(TransactionSession):
             )
         except subprocess.TimeoutExpired:
             return 124, "", "inspect timeout"
+
+    def edit_root(self) -> Path:
+        return self.shadow
 
     def extract_effects(self, *, early_stop_count: int = 256) -> tuple[Effect, ...]:
         self._planned_effects = diff_index_against_shadow(self.workspace, self._base_index, self.shadow)

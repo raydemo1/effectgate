@@ -10,10 +10,11 @@ EffectGate wraps shell commands inside an isolated Copy-on-Write transaction, ev
 ## 1. How to Execute Commands Safely
 
 - **When the `effectgate` MCP server is available**:
-  - Prefer `safe_exec(command=..., cwd=..., read_only=...)` instead of raw shell tools for commands that create, modify, move, or delete files or mutate Git state (`git checkout`, `git reset`, `git clean`, `rm`, migrations, bulk refactors).
+  - Call `safe_exec(command=...)` for shell commands and `safe_edit(file_path=..., old_string=..., new_string=...)` for literal edits. Omit old_string only to create a new file. Use workspace-relative paths.
+  - The project guard rejects native Bash, Edit, Write and apply_patch before execution. If rejected, use the corresponding protected tool. A HELD result means stop and request human review.
   - Pass `read_only=true` for pure inspection commands (`ls`, `rg`, `git status`, `git diff`, `pytest` when no fixture writes are needed) for lowest overhead.
 - **When using a CLI shell (or Claude Code with `PreToolUse` hook)**:
-  - If the `PreToolUse` hook is installed, Bash commands are automatically routed through `effectgate --workspace <ws> run -- <cmd>`.
+  - Only the legacy Claude `--mode rewrite` hook wraps Bash automatically with `effectgate --workspace <ws> run -- <cmd>`.
   - Otherwise invoke directly:
     ```bash
     effectgate --workspace . run -- <command>
@@ -61,4 +62,4 @@ If EffectGate is not yet wired into the user's client, suggest:
 - `effectgate install claude-code` — configure Claude Code `PreToolUse` hook, `.mcp.json`, and this Skill.
 - `effectgate install claude-desktop` — register the MCP server in Claude Desktop.
 - `effectgate install cursor` — configure `.cursor/mcp.json` and this Skill.
-- `effectgate install codex` — configure Codex MCP server and this Skill.
+- `effectgate install codex` — configure Codex project hooks, MCP server and this Skill.

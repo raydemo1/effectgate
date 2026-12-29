@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .backends import (
+    BackendRun,
     TransactionBackend,
     TransactionSession,
     diagnose_backends,
@@ -127,6 +128,63 @@ class EffectGate:
             "backends": diagnose_backends(self.tx_scratch),
         }
 
+    def edit(
+        self, file_path: str, new_string: str, old_string: str | None = None,
+        replace_all: bool = False,
+    ) -> RunResult:
+        """Stage a literal UTF-8 edit without putting file contents in argv or the audit log."""
+        path = self.workspace / file_path
+        rel = path.relative_to(self.workspace)
+        if not rel.parts or any(
+            part == ".." or part.rstrip(" .").casefold() in {".git", ".effectgate", "__pycache__"}
+            or ":" in part
+            for part in rel.parts
+        ):
+            raise ValueError("Invalid workspace edit path")
+        if not isinstance(replace_all, bool) or not isinstance(new_string, str):
+            raise ValueError("Invalid edit arguments")
+
+        def stage(session: TransactionSession) -> None:
+            root = session.edit_root()
+            dest = root / rel
+            for base in (self.workspace, root):
+                current = base
+                for part in rel.parts:
+                    current /= part
+                    if current.is_symlink() or current.resolve() != current:
+                        raise ValueError("Edits through links are unsupported")
+            # A snapshot already contains the input. An overlay's upper starts empty.
+            source = dest if dest.exists() else path
+            if not path.parent.is_dir():
+                raise ValueError("Create the parent directory with safe_exec first")
+            if old_string is None:
+                if source.exists() or path.exists():
+                    raise ValueError("File exists. Supply old_string to replace text.")
+                result = new_string
+            else:
+                if not old_string or not source.is_file():
+                    raise ValueError("Expected a regular file and non-empty old_string")
+                text = source.read_bytes().decode("utf-8")
+                if "\0" in text:
+                    raise ValueError("Binary files are unsupported")
+                old, new = old_string, new_string
+                if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+                    old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+                count = text.count(old)
+                if not count or (count > 1 and not replace_all):
+                    raise ValueError(f"Expected a unique match, found {count}. Re-read the file.")
+                result = text.replace(old, new)
+            # Synthetic overlay parents must not look like chmod operations.
+            for parent in reversed(rel.parents):
+                if not (root / parent).exists():
+                    (root / parent).mkdir()
+                    shutil.copymode(self.workspace / parent, root / parent)
+            dest.write_bytes(result.encode("utf-8"))
+            if old_string is not None and source != dest:
+                shutil.copymode(source, dest)
+
+        return self.run(f"safe_edit {rel.as_posix()}", _stage=stage)
+
     def run(
         self,
         command: str,
@@ -139,6 +197,7 @@ class EffectGate:
         grants: Sequence[str | Path] = (),
         sync_external: bool = True,
         on_commit_step: Callable[[str], None] | None = None,
+        _stage: Callable[[TransactionSession], None] | None = None,
     ) -> RunResult:
         """Execute `command` inside an isolated transaction and apply policy."""
         tx_id = f"tx_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
@@ -180,13 +239,14 @@ class EffectGate:
 
         try:
             # Stage 3: Command execution.
-            run_out = session.run(
-                command,
-                cwd=exec_cwd,
-                env=env,
-                timeout=timeout,
-                read_only=read_only,
-            )
+            if _stage is None:
+                run_out = session.run(
+                    command, cwd=exec_cwd, env=env, timeout=timeout, read_only=read_only,
+                )
+            else:
+                started = time.perf_counter()
+                _stage(session)
+                run_out = BackendRun(0, "Edit staged", "", False, (time.perf_counter() - started) * 1000)
 
             # Stage 4: Effect extraction, policy evaluation, conflict check, and WAL commit.
             t_post = time.perf_counter()
@@ -213,6 +273,7 @@ class EffectGate:
                 inspector=inspector,
             )
 
+            inspector.capture_creations(verdict.committed)
             rollback_available = False
             review_lines: tuple[str, ...] = ()
             final_state = "COMMITTED"
@@ -233,10 +294,13 @@ class EffectGate:
 
                 pending_hold = bool(verdict.held)
                 if verdict.commits:
+                    pre_unsaved = dict(base.unsaved_status)
+                    pre_head_oid = base.head_oid
                     committed_keys = self._wal_keys(verdict.committed)
                     expand_dirs = session.expand_backup_dirs(verdict.roots)
+                    wal_record: dict | None = None
                     if committed_keys or expand_dirs:
-                        self._wal_apply(
+                        wal_record = self._wal_apply(
                             tx_id=tx_id,
                             command=command,
                             session=session,
@@ -246,6 +310,7 @@ class EffectGate:
                             verdict=verdict,
                             keep=pending_hold,
                             on_step=on_commit_step,
+                            intended=inspector.intended,
                         )
                         rollback_available = True
                     else:
@@ -266,6 +331,15 @@ class EffectGate:
                     )
                     for rel in committed_rels:
                         self.wal.clear_origin(rel)
+                    if wal_record is not None and (not git_touched or base.head_oid == pre_head_oid):
+                        broken_chains = base.record_agent_writes(
+                            wal_record.get("pre_images", ()),
+                            wal_record.get("post_images", ()),
+                            pre_unsaved=pre_unsaved,
+                            intended=inspector.intended,
+                        )
+                        for rel, pre_img in broken_chains:
+                            self.wal.repin_origin(rel, dict(pre_img))
 
                 if pending_hold:
                     final_state = "HELD"
@@ -380,7 +454,8 @@ class EffectGate:
         verdict: EffectVerdict,
         keep: bool,
         on_step: Callable[[str], None] | None = None,
-    ) -> None:
+        intended: dict[str, str] | None = None,
+    ) -> dict:
         with self.wal.tx_lock(tx_id):
             self.wal.begin_apply(
                 tx_id,
@@ -392,7 +467,7 @@ class EffectGate:
             )
             try:
                 session.apply(roots, keep=keep, on_step=on_step)
-                self.wal.mark_committed(tx_id)
+                return self.wal.mark_committed(tx_id, intended=intended)
             except BaseException:
                 self.wal.rollback(tx_id, force=True, hold_lock=False)
                 raise
@@ -474,9 +549,9 @@ class EffectGate:
                     overlapped.extend(e.path for e in entry.verdict.committed)
                 else:
                     overlapped.extend(self.workspace / k for k in self.wal.post_commit_conflicts(prior))
-            self._held.pop(tx_id, None)
-            self.wal.delete_held(tx_id)
             if overlapped:
+                self._held.pop(tx_id, None)
+                self.wal.delete_held(tx_id)
                 entry.session.discard()
                 sample = ", ".join(str(p) for p in overlapped[:3])
                 msg = f"Approval aborted: concurrent modification touched {sample}"
@@ -505,6 +580,9 @@ class EffectGate:
                 )
             else:
                 entry.session.apply(roots, keep=False)
+
+            self._held.pop(tx_id, None)
+            self.wal.delete_held(tx_id)
 
             self.wal.record_workspace_commit(tx_id, roots)
             if self._baseline is not None:

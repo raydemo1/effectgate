@@ -31,7 +31,8 @@ def test_mcp_server_protocol_and_tools(tmp_path: Path) -> None:
 
         tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-        assert {"safe_exec", "tx_list", "tx_inspect", "tx_approve", "tx_rollback"} <= tool_names
+        assert {"safe_exec", "safe_edit", "tx_list", "tx_inspect", "tx_discard", "tx_rollback"} <= tool_names
+        assert "tx_approve" not in tool_names
 
         # Safe exec committed -> rollback via MCP.
         exec_resp = srv.handle_request({
@@ -44,15 +45,43 @@ def test_mcp_server_protocol_and_tools(tmp_path: Path) -> None:
         assert payload["state"] == "COMMITTED"
         assert (ws / "x.txt").exists()
 
-        rb_resp = srv.handle_request({
+        # Default MCP server refuses forced rollback and tx_approve to prevent agent self-approval.
+        forced_deny = srv.handle_request({
             "jsonrpc": "2.0",
             "id": 4,
+            "method": "tools/call",
+            "params": {"name": "tx_rollback", "arguments": {"tx_id": payload["tx_id"], "force": True}},
+        })
+        assert forced_deny is not None and forced_deny["result"]["isError"] is True
+        assert "disabled by default" in forced_deny["result"]["content"][0]["text"]
+
+        approve_deny = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "tx_approve", "arguments": {"tx_id": payload["tx_id"]}},
+        })
+        assert approve_deny is not None and approve_deny["result"]["isError"] is True
+        assert "disabled by default" in approve_deny["result"]["content"][0]["text"]
+
+        # Normal conflict-checked rollback still works by default.
+        rb_resp = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 6,
             "method": "tools/call",
             "params": {"name": "tx_rollback", "arguments": {"tx_id": payload["tx_id"]}},
         })
         rb_payload = json.loads(rb_resp["result"]["content"][0]["text"])
         assert rb_payload["state"] == "ROLLED_BACK"
         assert not (ws / "x.txt").exists()
+
+        # Explicit opt-in exposes tx_approve.
+        opt_in_srv = EffectGateMCPServer(gate, allow_mcp_approve=True)
+        opt_tools = {
+            t["name"]
+            for t in opt_in_srv.handle_request({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})["result"]["tools"]
+        }
+        assert "tx_approve" in opt_tools
 
 
 def test_claude_code_pre_tool_use_hook_rewrite(tmp_path: Path) -> None:

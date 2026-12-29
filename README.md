@@ -20,7 +20,8 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 ## Architecture
 
 ```text
-  Claude Code / Codex (PreToolUse Hook)  ·  MCP Clients (stdio)  ·  CLI / Python SDK
+  Claude Code / Codex (PreToolUse guard)       MCP clients         CLI / Python SDK
+        deny native writes → agent calls safe_edit or safe_exec via stdio
                                          │
                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────────┐
@@ -70,7 +71,7 @@ AI coding agents execute arbitrary shell commands inside a developer's active wo
 
 3. **Fail-Closed Policy & Audit Redaction (`src/effectgate/policy.py`)**
    - **O(1) Empty-Truncation & Budget Fail-Closed**: Truncating any non-empty file (even a 64 MiB+ database) to 0 bytes is flagged immediately via `lstat`; if a protected/unrecoverable file exceeds `max_inspection_bytes`, policy **fails closed (`HOLD`)** instead of silently committing.
-   - **Ordered Structural Retention + Anti-Bloat**: Uses `SequenceMatcher` ordered matching + repetition bloat detection (`cat f f f > f`) evaluated against both the immediate pre-command file and the pinned session-origin CAS snapshot.
+   - **Session write tracking.** Git-dirty files remain protected. For eligible UTF-8 edits, EffectGate checks the previous version against the in-memory SHA-256 record and compares staged bytes with the WAL post-image. Initially clean files must retain enough HEAD content. Newly created files must retain at least the configured byte fraction. Deletes and empty truncations never receive this exemption. Ownership lasts only for this gate instance. Content matching cannot identify an editor or guarantee that a change was intended.
    - **Sensitive Audit Redaction**: `.env`, key files, and credential patterns never emit raw unified diffs into review lines or `audit.jsonl`; inline `KEY=value` secrets in command strings are scrubbed before audit persistence.
 
 4. **Honest End-to-End Stage Timing (`StageTimings`)**
@@ -88,7 +89,7 @@ pip install -e .
 # 1. Inspect host backend & installed integrations:
 effectgate doctor
 
-# 2. Claude Code (PreToolUse Bash Hook + .mcp.json + Agent Skill):
+# 2. Claude Code (Bash/Edit/Write guard + .mcp.json + Agent Skill):
 effectgate --workspace /path/to/repo install claude-code --scope project
 # Or load this repo directly as a Claude Code plugin:
 # claude --plugin-dir /path/to/effectgate
@@ -99,8 +100,8 @@ effectgate --workspace /path/to/repo install claude-desktop
 # 4. Cursor (.cursor/mcp.json + Agent Skill):
 effectgate --workspace /path/to/repo install cursor --scope project
 
-# 5. OpenAI Codex CLI (config.toml MCP server + Agent Skill):
-effectgate --workspace /path/to/repo install codex --scope user
+# 5. OpenAI Codex CLI (Bash/apply_patch guard + project MCP server + Agent Skill):
+effectgate --workspace /path/to/repo install codex --scope project
 
 # 6. Any Agent Skills-compatible client (Antigravity / OpenCode / Windsurf / Cline):
 effectgate --workspace /path/to/repo install skill --scope project
@@ -111,6 +112,26 @@ effectgate skill
 effectgate --workspace /path/to/repo install claude-code --dry-run
 effectgate --workspace /path/to/repo uninstall claude-code --scope project
 ```
+
+### Project hooks and MCP
+
+Restart the client, review the project configuration and trust the hook and server before use.
+The default project install for Claude Code and Codex uses a persistent MCP server. Its
+`guard_native` callback denies matching native calls without executing them. The agent must
+call `safe_exec` for commands or `safe_edit` for literal UTF-8 edits. Calling these tools
+directly avoids an extra model turn. Both use the same policy, approval, audit and rollback path.
+
+For `safe_edit`, use a workspace-relative path, a unique `old_string` and a `new_string`.
+Use `replace_all` for repeated matches. Omit `old_string` only when creating a new file
+under an existing directory. On `HELD`, stop and request human review.
+
+The guard only covers named tools on clients that support and enable MCP hooks.
+Claude Code uses `onFailure: block`. Codex requires the server at startup, but hook
+failures at runtime can still leave native operations unguarded. Check the hook in a
+disposable workspace first. User-scope installs retain the earlier behavior (Claude
+Bash rewrite or Codex MCP only). Explicit Claude `--mode rewrite` and `--mode intercept`
+also cover Bash only. See [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+and [Codex hooks](https://developers.openai.com/codex/hooks/).
 
 ### Cross-Process CLI & Web Approval Loop
 
@@ -148,7 +169,8 @@ The regression suites combine real commands, on-disk checks and deterministic fa
 
 | Verification Suite | Command | Scope |
 | :--- | :--- | :--- |
-| **Core, Consistency & Integration Suite** | `python -m pytest -v` | 64 tests covering WAL recovery, directory conflicts, partial approval, Git and protected assets, real Bash hook execution, installer ownership, MCP, Web UI and Linux overlayfs. Linux-specific cases require a working bubblewrap backend or Bash. |
+| **Core, Consistency & Integration Suite** | `python -m pytest -v` | 94 WSL2 Linux / 64 Windows passed (30 skipped on Windows): WAL recovery, directory conflicts, partial approval, Git & staged-only assets, session write tracking, MCP self-approval block, Bash hooks, project MCP guards, transactional edits, installer ownership, Web UI and Linux overlayfs. |
+| **Experiment B** | `python -m benchmarks.eval_protection linux_overlay` | [Scripted stress pilot](benchmarks/experiment_b_results.json) on five OSS repositories. Of 36 native losses, 32 were prevented (88.9%) and 4 recovered. All 12 benign controls passed. See [scope and reproduction](benchmarks/REAL_AGENT_EVAL.zh-CN.md#experiment-b-pilot). |
 | **Crash-Consistency Chaos Harness** | `python -m benchmarks.chaos_crash` | 5/5 passed: Python exception injection at commit steps 1–4 + simulated `APPLYING` torn-file startup recovery (note: verifies Python exceptions and process-crash recovery, not physical power loss) |
 | **Adversarial & Incident Regression** | `python -m benchmarks.incidents` | 8/8 passed: Codex #6022, `.env`/`.db` deletion, `cat f f f` bloat, multi-step slow nibble, 25/150 submodule wipe, `.bak/` laundering, mid-session IDE edit sync, legit `git stash` allowed |
 | **Static Lint** | `ruff check src tests benchmarks` | 0 warnings / 0 errors |
@@ -185,8 +207,8 @@ Be explicit about what is `O(touched)` and what is **not**:
 
 - **Compensating WAL, not filesystem-snapshot ACID.** Multi-file commits apply path-by-path under a per-transaction lock; external processes observing the workspace mid-commit may see intermediate files, and durability is verified against Python exceptions and process crashes (not physical power-loss fsync ordering of parent directories).
 - **Non-zero exit codes still commit by default.** If a command writes a file and exits non-zero (e.g. partial build artifact or failed test writing a fixture), safe in-scope writes commit unless policy flags destructive loss.
-- **Host containment strength varies by OS backend.** Full pre-exec mount + network + secret-mask isolation requires Linux (`linux_overlay` with `bwrap >= 0.10` and unprivileged userns; Ubuntu 24.04+ may require allowing `bwrap` in AppArmor). macOS uses APFS `clonefile` CoW for the workspace without network namespaces (not yet verified on physical macOS hardware). Windows uses `shadow_snapshot` (`pre_exec_isolated=false`) which isolates workspace writes against a pre-command index and detects concurrent IDE edits on touched paths, but does not confine absolute host paths outside the workspace.
-- **Held transaction cleanup & MCP approval trust model.** Persisted held transactions remain in `<state_dir>/held/` until approved or discarded (by CLI, Web UI, or MCP). MCP's `tx_approve` delegates human-authorization enforcement to the MCP client host (paired with `SKILL.md` instructing agents never to self-approve or bypass holds).
+- **Host containment strength varies by OS backend.** Full pre-exec mount + network + secret-mask isolation requires Linux (`linux_overlay` with `bwrap >= 0.10` and unprivileged userns; Ubuntu 24.04+ may require allowing `bwrap` in AppArmor). macOS uses APFS `clonefile` CoW for workspace staging without Seatbelt or network namespaces (`pre_exec_isolated=false`, not yet verified on physical macOS hardware). Windows uses `shadow_snapshot` (`pre_exec_isolated=false`, skipping heavy dependency/cache dirs like `node_modules` and `.venv`) which isolates workspace writes against a pre-command index and detects concurrent IDE edits on touched paths, but does not confine absolute host paths outside the workspace.
+- **Held transaction cleanup & MCP approval trust model.** Persisted held transactions remain in `<state_dir>/held/` until approved or discarded (by CLI or Web UI). To prevent agent self-approval via prompt injection or auto-approved MCP tool lists, `tx_approve` and `tx_rollback(force=true)` are **disabled by default** on the MCP server (opt-in only via `effectgate mcp --allow-mcp-approve`); human approval stays out-of-band on the CLI / Web UI.
 - **Threat model is accidental agent mistakes, not a hostile adversary.** Default `--unshare-net` and `~/.ssh`/`~/.aws` masking reduce accidental secret leakage, but a malicious process with granted network access could still exfiltrate readable source files inside the workspace.
 
 ---

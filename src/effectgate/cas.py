@@ -378,6 +378,11 @@ class WALManager:
             self._origins.pop(rel_path, None)
             self._save_origins()
 
+    def repin_origin(self, rel_path: str, pre_image: dict) -> None:
+        """Re-anchor a file's session origin when an external user edit broke agent ownership."""
+        self._origins[rel_path] = dict(pre_image)
+        self._save_origins()
+
     def clear_all_origins(self) -> None:
         if self._origins:
             self._origins.clear()
@@ -588,7 +593,7 @@ class WALManager:
         _atomic_write_json(self.wal_path(tx_id), record)
         return record
 
-    def mark_committed(self, tx_id: str, **extra: object) -> dict:
+    def mark_committed(self, tx_id: str, *, intended: dict[str, str] | None = None, **extra: object) -> dict:
         """Record post-commit fingerprints for all WAL paths and mark COMMITTED."""
         record = self.load_wal(tx_id)
         if record is None:
@@ -603,6 +608,9 @@ class WALManager:
             post = self._snapshot_single(rel, store_blob=False).to_dict()
             if post["kind"] == "dir" and before[rel]["kind"] != "dir":
                 post["tree_digest"] = self.tree_digest(rel)
+            # An external save after apply must not become our rollback target.
+            if intended and rel in intended and post.get("sha256") != intended[rel]:
+                post["external_change"] = True
             after[rel] = post
         if pending:
             record.setdefault("phases", [record["verdict"]]).append(pending["verdict"])
@@ -650,6 +658,9 @@ class WALManager:
         conflicts: list[str] = []
         original = {img["rel_path"]: img["kind"] for img in record["pre_images"]}
         for item in record.get("post_images", []):
+            if item.get("external_change"):
+                conflicts.append(item["rel_path"])
+                continue
             expected = PreImage.from_dict(item)
             try:
                 actual = self._snapshot_single(expected.rel_path, store_blob=False)

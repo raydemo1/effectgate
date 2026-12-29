@@ -18,10 +18,34 @@ PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS = [
     {
+        "name": "guard_native",
+        "description": "Host PreToolUse callback only. Never invoke as an agent.",
+        "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}}},
+    },
+    {
+        "name": "safe_edit",
+        "description": (
+            "Edit a UTF-8 workspace file transactionally. Replace a unique literal old_string "
+            "with new_string, or set replace_all. Omit old_string only to CREATE a new file. "
+            "Use instead of Edit, Write or apply_patch. Stop on HELD."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["file_path", "new_string"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "safe_exec",
         "description": (
             "Execute a shell command inside EffectGate's transactional sandbox. "
-            "Safe changes commit atomically with an instant rollback handle; "
+            "Use instead of native Bash. Safe changes commit with a rollback handle; "
             "destructive or out-of-scope changes are held with a diff for human review."
         ),
         "inputSchema": {
@@ -98,8 +122,14 @@ TOOL_DEFINITIONS = [
 class EffectGateMCPServer:
     """Handles MCP JSON-RPC 2.0 requests against an EffectGate instance."""
 
-    def __init__(self, gate: EffectGate) -> None:
+    def __init__(self, gate: EffectGate, *, allow_mcp_approve: bool = False) -> None:
         self.gate = gate
+        self.allow_mcp_approve = allow_mcp_approve
+
+    def _exposed_tools(self) -> list[dict]:
+        if self.allow_mcp_approve:
+            return TOOL_DEFINITIONS
+        return [t for t in TOOL_DEFINITIONS if t["name"] != "tx_approve"]
 
     def handle_request(self, request: dict) -> dict | None:
         req_id = request.get("id")
@@ -120,14 +150,26 @@ class EffectGateMCPServer:
         if method == "ping":
             return self._ok(req_id, {})
         if method == "tools/list":
-            return self._ok(req_id, {"tools": TOOL_DEFINITIONS})
+            return self._ok(req_id, {"tools": self._exposed_tools()})
         if method == "tools/call":
             return self._call_tool(req_id, params.get("name", ""), params.get("arguments") or {})
         return self._err(req_id, -32601, f"Method not found: {method}")
 
     def _call_tool(self, req_id: object, name: str, args: dict) -> dict:
         try:
-            if name == "safe_exec":
+            if name == "guard_native":
+                # Never execute in a permission hook. The approved MCP call is the only writer.
+                payload = {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        "EffectGate: native call not executed. Use effectgate safe_exec for shell "
+                        "or safe_edit for files. Do not retry a HELD transaction."
+                    ),
+                }}
+            elif name == "safe_edit":
+                payload = self.gate.edit(**args).to_dict()
+            elif name == "safe_exec":
                 res = self.gate.run(
                     command=str(args["command"]),
                     cwd=args.get("cwd"),
@@ -149,6 +191,18 @@ class EffectGateMCPServer:
                     return self._tool_text(req_id, {"error": f"Unknown transaction: {tx_id}"}, is_error=True)
                 payload = {"held": held, "wal": wal}
             elif name == "tx_approve":
+                if not self.allow_mcp_approve:
+                    return self._tool_text(
+                        req_id,
+                        {
+                            "error": (
+                                "MCP tx_approve is disabled by default to prevent agent self-approval. "
+                                "Ask the human to run `effectgate approve <tx_id>` or use the Web UI "
+                                "(or start the server with `--allow-mcp-approve`)."
+                            )
+                        },
+                        is_error=True,
+                    )
                 payload = self.gate.approve(
                     str(args["tx_id"]),
                     decision=str(args.get("decision", "Approved via MCP")),
@@ -159,7 +213,20 @@ class EffectGateMCPServer:
                     decision=str(args.get("decision", "Discarded via MCP")),
                 )
             elif name == "tx_rollback":
-                payload = self.gate.rollback(str(args["tx_id"]), force=bool(args.get("force", False)))
+                force = bool(args.get("force", False))
+                if force and not self.allow_mcp_approve:
+                    return self._tool_text(
+                        req_id,
+                        {
+                            "error": (
+                                "Forced rollback (`force=true`) via MCP is disabled by default. "
+                                "Ask the human to run `effectgate rollback --force <tx_id>` "
+                                "(or start the server with `--allow-mcp-approve`)."
+                            )
+                        },
+                        is_error=True,
+                    )
+                payload = self.gate.rollback(str(args["tx_id"]), force=force)
             else:
                 return self._err(req_id, -32602, f"Unknown tool: {name}")
             return self._tool_text(req_id, payload, is_error=False)
@@ -211,7 +278,8 @@ def run_mcp_stdio(
     state_dir: str | Path | None = None,
     backend: str = "auto",
     allow_network: bool = False,
+    allow_mcp_approve: bool = False,
 ) -> None:
     cfg = PolicyConfig(allow_network=allow_network)
     with EffectGate(workspace, state_dir=state_dir, config=cfg, backend=backend) as gate:
-        EffectGateMCPServer(gate).serve_stdio()
+        EffectGateMCPServer(gate, allow_mcp_approve=allow_mcp_approve).serve_stdio()

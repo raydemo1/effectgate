@@ -24,6 +24,10 @@ class TransactionSession(ABC):
     backend_name: str = "unknown"
     is_pre_exec_isolated: bool = False
 
+    def edit_root(self) -> Path:
+        """Private workspace where a single text edit can be staged."""
+        raise NotImplementedError("This backend cannot stage edits")
+
     @abstractmethod
     def run(
         self,

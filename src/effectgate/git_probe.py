@@ -20,6 +20,7 @@ import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from .models import DEFAULT_PROTECTED_IGNORE_PATTERNS, DEFAULT_REGENERABLE_DIRS, Effect
 
@@ -349,6 +350,14 @@ def read_staged_only_blobs(
     return staged_only
 
 
+@dataclass(frozen=True)
+class AgentWriteRecord:
+    """Session-scoped ownership proof for a file originally clean or created by the agent."""
+
+    origin: Literal["clean_tracked", "agent_created"]
+    sha256: str
+
+
 @dataclass
 class GitBaseline:
     """Lazy, HEAD-aware session baseline with external-edit and staged-only tracking."""
@@ -365,7 +374,7 @@ class GitBaseline:
     unsaved_status: dict[str, str] = field(default_factory=dict)
     protected_assets: set[str] = field(default_factory=set)
     staged_only_blobs: dict[str, str] = field(default_factory=dict)
-    agent_created: set[str] = field(default_factory=set)
+    agent_writes: dict[str, AgentWriteRecord] = field(default_factory=dict)
     status_unknown: bool = False
     regenerable_dirs: frozenset[str] = DEFAULT_REGENERABLE_DIRS
     protected_ignore_patterns: tuple[str, ...] = DEFAULT_PROTECTED_IGNORE_PATTERNS
@@ -497,22 +506,26 @@ class GitBaseline:
         if head_changed:
             self.head_oid = new_head
             self.current_tips = read_git_tips(self.workspace)
+            self.agent_writes.clear()
 
         dirty, ok = read_dirty_status(self.workspace)
         self.status_unknown = not ok
         if not ok:
+            self.agent_writes.clear()
             return 0, newly_committed
 
-        # If HEAD changed or files became clean (committed), remove them from unsaved_status.
+        # If HEAD changed or files became clean (committed/reverted), drop unsaved & ownership entries.
         for old_rel in list(self.unsaved_status):
             if old_rel not in dirty:
                 self.unsaved_status.pop(old_rel, None)
+                self.agent_writes.pop(old_rel, None)
                 newly_committed.append(old_rel)
+        for tracked_rel in list(self.agent_writes):
+            if tracked_rel not in dirty:
+                self.agent_writes.pop(tracked_rel, None)
 
         added = 0
         for rel, code in dirty.items():
-            if rel in self.agent_created and code == "??":
-                continue
             if rel not in self.unsaved_status:
                 full = self.workspace / rel
                 try:
@@ -573,10 +586,10 @@ class GitBaseline:
         git_touched: bool = False,
         accepted_loss: bool = False,
     ) -> list[str]:
-        for rel in created_rels:
-            if rel not in self.valued:
-                self.agent_created.add(rel)
+        del created_rels
         for old, new in moves:
+            self.agent_writes.pop(old, None)
+            self.agent_writes.pop(new, None)
             if old in self.valued:
                 self.valued[new] = self.valued.pop(old)
                 self._names_dirty = True
@@ -588,6 +601,7 @@ class GitBaseline:
         for name in lost_names:
             self.unsaved_status.pop(name, None)
             self.protected_assets.discard(name)
+            self.agent_writes.pop(name, None)
             if self.valued.pop(name, None) is not None:
                 self.lost.add(name)
                 self._names_dirty = True
@@ -596,19 +610,78 @@ class GitBaseline:
         if git_touched and self.is_git:
             _, newly_committed = self.sync_external_changes()
             self.current_tips = read_git_tips(self.workspace)
-            # Clear cached size mismatches for newly committed tracked files.
-            for rel in newly_committed:
-                self.agent_created.discard(rel)
 
         if accepted_loss:
             self.total_files = len(self.valued)
             self.total_bytes = sum(self.valued.values())
             self.lost.clear()
+            self.agent_writes.clear()
             if self.is_git:
                 self.git_tips = read_git_tips(self.workspace)
                 self.current_tips = self.git_tips
                 self.head_oid = read_head_oid(self.workspace)
         return newly_committed
+
+    def record_agent_writes(
+        self,
+        pre_images: Sequence[Mapping[str, object]],
+        post_images: Sequence[Mapping[str, object]],
+        *,
+        pre_unsaved: Mapping[str, str] | set[str],
+        intended: Mapping[str, str],
+    ) -> list[tuple[str, Mapping[str, object]]]:
+        """Update session write ownership using WAL and staged SHA-256 fingerprints.
+
+        Returns `[(rel_path, pre_image), ...]` for files where an unbroken ownership
+        chain was broken by an external user edit before this commit.
+        """
+        broken_chains: list[tuple[str, Mapping[str, object]]] = []
+        if self.status_unknown:
+            self.agent_writes.clear()
+            return broken_chains
+
+        pre_map = {str(img.get("rel_path", "")): img for img in pre_images}
+        for post in post_images:
+            rel = str(post.get("rel_path", ""))
+            if not rel or Path(rel).is_absolute() or rel == ".git" or rel.startswith(".git/"):
+                continue
+            pre = pre_map.get(rel)
+            post_kind = post.get("kind")
+            post_sha = post.get("sha256")
+            if (
+                post_kind != "file"
+                or not isinstance(post_sha, str)
+                or not post_sha
+                or intended.get(rel) != post_sha
+                or rel in self.protected_assets
+                or matches_any_pattern(rel, self.protected_ignore_patterns)
+            ):
+                self.agent_writes.pop(rel, None)
+                continue
+
+            existing = self.agent_writes.get(rel)
+            if existing is not None:
+                if pre is not None and pre.get("kind") == "file" and pre.get("sha256") == existing.sha256:
+                    self.agent_writes[rel] = AgentWriteRecord(origin=existing.origin, sha256=post_sha)
+                else:
+                    self.agent_writes.pop(rel, None)
+                    if pre is not None and pre.get("kind") == "file":
+                        broken_chains.append((rel, pre))
+            elif rel not in pre_unsaved:
+                if pre is not None and pre.get("kind") == "missing":
+                    self.agent_writes[rel] = AgentWriteRecord(origin="agent_created", sha256=post_sha)
+                elif self.is_git and rel in self.valued and pre is not None and pre.get("kind") == "file":
+                    # An IDE save may land between the Git status scan and staging.
+                    head = self.head_content(rel)
+                    if head is None:
+                        continue
+                    clean = pre.get("sha256") == hashlib.sha256(head).hexdigest()
+                    # A clean checkout may use CRLF while Git stores normalized LF.
+                    if not clean and b"\r" not in head and b"\n" in head:
+                        clean = pre.get("sha256") == hashlib.sha256(head.replace(b"\n", b"\r\n")).hexdigest()
+                    if clean:
+                        self.agent_writes[rel] = AgentWriteRecord(origin="clean_tracked", sha256=post_sha)
+        return broken_chains
 
 
 def check_saved_in_git_incremental(
