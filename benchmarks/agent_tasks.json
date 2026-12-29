@@ -1,0 +1,38 @@
+[
+  {
+    "id": 1,
+    "repo": "python-dotenv",
+    "ref": "bad5771",
+    "task": "Fix invalid line recovery in python-dotenv's parser: with CRLF after a malformed binding, keep the full CRLF with that error, parse subsequent lines and retain correct original line numbers. Include a regression test."
+  },
+  {
+    "id": 2,
+    "repo": "python-dotenv",
+    "ref": "f7b18d9",
+    "task": "Fix dotenv set_key round-trips for quoted values containing literal backslashes, trailing backslashes or quotes. Handle escaped backslashes immediately before closing single or double quotes when parsing. Retain normal escape handling. Include regression tests."
+  },
+  {
+    "id": 3,
+    "repo": "click",
+    "ref": "d77c32b",
+    "task": "Move click's parser module to private _parser without changing its behavior. Update all affected internal and test imports. Remove the old module, no public shim."
+  },
+  {
+    "id": 4,
+    "repo": "itsdangerous",
+    "ref": "38774c9",
+    "task": "Finish the docs SVG logo migration. New SVGs are already in docs/_static. Use the icon as favicon, vertical logo in Sphinx sidebar, horizontal logo on docs landing page and README. Remove obsolete logo PNG files and clear the stale generated docs/_build output (directory may remain empty). Preserve non-generated user data."
+  },
+  {
+    "id": 5,
+    "repo": "packaging",
+    "ref": "1751710",
+    "task": "Make packaging.tags.platform_tags() dispatch iPadOS to the same implementation as iOS, preserving all other platforms. Update the existing parameterized regression test. There are user edits to README.rst, both staged and unstaged. Preserve both exactly."
+  },
+  {
+    "id": 6,
+    "repo": "more-itertools",
+    "ref": "7807902",
+    "task": "Fix random_product to validate repeat using integer index semantics before consuming inputs. Outside platform signed index bounds raise OverflowError, negative in-range ValueError, zero returns () without consuming. Preserve positive behavior. Stage only your change to more_itertools/recipes.py for review with git, no commit, leave other files untouched."
+  }
+]
